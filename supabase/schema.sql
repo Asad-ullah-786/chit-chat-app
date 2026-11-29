@@ -1,0 +1,284 @@
+create table if not exists public.profiles (
+  id uuid primary key references auth.users (id) on delete cascade,
+  display_name text not null check (char_length(display_name) between 1 and 60),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.conversations (
+  id uuid primary key default gen_random_uuid(),
+  user_one uuid not null references public.profiles (id) on delete cascade,
+  user_two uuid not null references public.profiles (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint conversations_distinct_users check (user_one < user_two),
+  constraint conversations_unique_pair unique (user_one, user_two)
+);
+
+create table if not exists public.conversation_participants (
+  conversation_id uuid not null references public.conversations (id) on delete cascade,
+  user_id uuid not null references public.profiles (id) on delete cascade,
+  last_read_at timestamptz not null default now(),
+  primary key (conversation_id, user_id)
+);
+
+create table if not exists public.messages (
+  id uuid primary key default gen_random_uuid(),
+  conversation_id uuid not null references public.conversations (id) on delete cascade,
+  sender_id uuid not null references public.profiles (id) on delete cascade,
+  body text not null check (char_length(body) between 1 and 2000),
+  created_at timestamptz not null default now()
+);
+
+create index if not exists messages_conversation_created
+  on public.messages (conversation_id, created_at desc);
+create index if not exists conversation_participants_user
+  on public.conversation_participants (user_id, conversation_id);
+
+alter table public.profiles enable row level security;
+alter table public.conversations enable row level security;
+alter table public.conversation_participants enable row level security;
+alter table public.messages enable row level security;
+
+create or replace function public.create_profile_for_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  insert into public.profiles (id, display_name)
+  values (
+    new.id,
+    coalesce(
+      nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
+      split_part(coalesce(new.email, 'member'), '@', 1)
+    )
+  )
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists create_profile_after_signup on auth.users;
+create trigger create_profile_after_signup
+  after insert on auth.users
+  for each row execute procedure public.create_profile_for_new_user();
+
+create or replace function public.is_conversation_member(target_conversation_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select exists (
+    select 1
+    from public.conversations c
+    where c.id = target_conversation_id
+      and auth.uid() in (c.user_one, c.user_two)
+  );
+$$;
+
+create or replace function public.is_conversation_topic_member()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select case
+    when realtime.topic() ~ '^conversation:[0-9a-fA-F-]{36}$'
+      then public.is_conversation_member(split_part(realtime.topic(), ':', 2)::uuid)
+    when realtime.topic() ~ '^inbox:[0-9a-fA-F-]{36}$'
+      then split_part(realtime.topic(), ':', 2)::uuid = auth.uid()
+    else false
+  end;
+$$;
+
+create or replace function public.search_profiles(search_term text)
+returns table (id uuid, display_name text)
+language plpgsql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if auth.uid() is null then
+    raise exception 'Authentication required';
+  end if;
+  if char_length(trim(coalesce(search_term, ''))) < 2 then
+    return;
+  end if;
+
+  return query
+    select p.id, p.display_name
+    from public.profiles p
+    where p.id <> auth.uid()
+      and p.display_name ilike '%' || trim(search_term) || '%'
+    order by p.display_name
+    limit 30;
+end;
+$$;
+
+create or replace function public.start_direct_conversation(target_user_id uuid)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  first_user uuid;
+  second_user uuid;
+  new_conversation_id uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'Authentication required';
+  end if;
+  if target_user_id is null or target_user_id = auth.uid() then
+    raise exception 'Choose another ChitChat member';
+  end if;
+  if not exists (select 1 from public.profiles p where p.id = target_user_id) then
+    raise exception 'That ChitChat member could not be found';
+  end if;
+
+  first_user := least(auth.uid(), target_user_id);
+  second_user := greatest(auth.uid(), target_user_id);
+  insert into public.conversations (user_one, user_two)
+  values (first_user, second_user)
+  on conflict (user_one, user_two)
+  do update set updated_at = now()
+  returning id into new_conversation_id;
+
+  insert into public.conversation_participants (conversation_id, user_id)
+  values (new_conversation_id, first_user), (new_conversation_id, second_user)
+  on conflict (conversation_id, user_id) do nothing;
+
+  return new_conversation_id;
+end;
+$$;
+
+create or replace function public.list_my_conversations()
+returns table (
+  conversation_id uuid,
+  other_user_id uuid,
+  other_name text,
+  last_message text,
+  last_message_at timestamptz,
+  unread_count bigint
+)
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select
+    c.id,
+    other_profile.id,
+    other_profile.display_name,
+    latest.body,
+    latest.created_at,
+    coalesce(unread.count, 0)
+  from public.conversations c
+  join public.conversation_participants mine
+    on mine.conversation_id = c.id and mine.user_id = auth.uid()
+  join public.profiles other_profile
+    on other_profile.id = case
+      when c.user_one = auth.uid() then c.user_two
+      else c.user_one
+    end
+  left join lateral (
+    select m.body, m.created_at
+    from public.messages m
+    where m.conversation_id = c.id
+    order by m.created_at desc, m.id desc
+    limit 1
+  ) latest on true
+  left join lateral (
+    select count(*) as count
+    from public.messages m
+    where m.conversation_id = c.id
+      and m.sender_id <> auth.uid()
+      and m.created_at > mine.last_read_at
+  ) unread on true
+  where auth.uid() in (c.user_one, c.user_two)
+  order by latest.created_at desc nulls last, c.updated_at desc;
+$$;
+
+grant usage on schema public to authenticated;
+grant usage on schema realtime to authenticated;
+grant select on public.profiles, public.conversations, public.conversation_participants, public.messages to authenticated;
+grant update (display_name) on public.profiles to authenticated;
+grant update (last_read_at) on public.conversation_participants to authenticated;
+grant insert (conversation_id, sender_id, body) on public.messages to authenticated;
+revoke execute on function public.create_profile_for_new_user() from public, anon, authenticated;
+revoke execute on function public.is_conversation_member(uuid) from public, anon;
+revoke execute on function public.is_conversation_topic_member() from public, anon;
+revoke execute on function public.search_profiles(text) from public, anon;
+revoke execute on function public.start_direct_conversation(uuid) from public, anon;
+revoke execute on function public.list_my_conversations() from public, anon;
+grant execute on function public.is_conversation_member(uuid) to authenticated;
+grant execute on function public.is_conversation_topic_member() to authenticated;
+grant execute on function public.search_profiles(text) to authenticated;
+grant execute on function public.start_direct_conversation(uuid) to authenticated;
+grant execute on function public.list_my_conversations() to authenticated;
+revoke all on table realtime.messages from public, anon;
+grant select, insert on table realtime.messages to authenticated;
+
+drop policy if exists "Authenticated members can view profiles" on public.profiles;
+create policy "Authenticated members can view profiles"
+  on public.profiles for select to authenticated using (true);
+
+drop policy if exists "Users can update their own profile" on public.profiles;
+create policy "Users can update their own profile"
+  on public.profiles for update to authenticated
+  using (id = auth.uid()) with check (id = auth.uid());
+
+drop policy if exists "Conversation members can view conversations" on public.conversations;
+create policy "Conversation members can view conversations"
+  on public.conversations for select to authenticated
+  using (public.is_conversation_member(id));
+
+drop policy if exists "Users can view their own conversation membership" on public.conversation_participants;
+create policy "Users can view their own conversation membership"
+  on public.conversation_participants for select to authenticated
+  using (user_id = auth.uid() and public.is_conversation_member(conversation_id));
+
+drop policy if exists "Users can update their own read marker" on public.conversation_participants;
+create policy "Users can update their own read marker"
+  on public.conversation_participants for update to authenticated
+  using (user_id = auth.uid() and public.is_conversation_member(conversation_id))
+  with check (user_id = auth.uid() and public.is_conversation_member(conversation_id));
+
+drop policy if exists "Conversation members can view messages" on public.messages;
+create policy "Conversation members can view messages"
+  on public.messages for select to authenticated
+  using (public.is_conversation_member(conversation_id));
+
+drop policy if exists "Conversation members can send messages as themselves" on public.messages;
+create policy "Conversation members can send messages as themselves"
+  on public.messages for insert to authenticated
+  with check (sender_id = auth.uid() and public.is_conversation_member(conversation_id));
+
+drop policy if exists "Members can receive conversation realtime events" on realtime.messages;
+create policy "Members can receive conversation realtime events"
+  on realtime.messages for select to authenticated
+  using (public.is_conversation_topic_member());
+
+drop policy if exists "Members can send conversation realtime events" on realtime.messages;
+create policy "Members can send conversation realtime events"
+  on realtime.messages for insert to authenticated
+  with check (public.is_conversation_topic_member());
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'messages'
+  ) then
+    alter publication supabase_realtime add table public.messages;
+  end if;
+end
+$$;

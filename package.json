@@ -1,0 +1,21 @@
+{
+  "name": "chitchat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real-time ChitChat messenger with Supabase authentication",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.57.0"
+  },
+  "devDependencies": {
+    "vite": "^6.3.5"
+  }
+}

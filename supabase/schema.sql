@@ -64,6 +64,16 @@ create trigger create_profile_after_signup
   after insert on auth.users
   for each row execute procedure public.create_profile_for_new_user();
 
+insert into public.profiles (id, display_name)
+select
+  u.id,
+  coalesce(
+    nullif(trim(u.raw_user_meta_data ->> 'display_name'), ''),
+    split_part(coalesce(u.email, 'member'), '@', 1)
+  )
+from auth.users u
+on conflict (id) do nothing;
+
 create or replace function public.is_conversation_member(target_conversation_id uuid)
 returns boolean
 language sql

@@ -391,7 +391,23 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
   .sidebar-top { padding-bottom: 12px; }
   .section-heading { padding-top: 14px; padding-bottom: 10px; }
   .auth-screen { align-items: start; padding-top: 12px; padding-bottom: 12px; }
-  .auth-brand { margin-bottom: 22px; }
+  .auth-card { padding: 16px 18px 14px; }
+  .auth-brand { margin-bottom: 14px; }
+  .auth-heading h1 { margin: 7px 0 5px; font-size: 27px; }
+  .auth-heading p { margin-bottom: 10px; font-size: 11px; }
+  .auth-tabs { gap: 3px; padding: 3px; margin-bottom: 12px; }
+  .auth-tab { padding: 7px; }
+  .form-field { margin-bottom: 8px; }
+  .form-field label { margin-bottom: 4px; }
+  .form-field input { height: 37px; }
+  .password-toggle { height: 37px; }
+  .field-hint { font-size: 8px; }
+  .demo-note { padding: 6px 8px; margin-bottom: 8px; font-size: 8px; }
+  .auth-submit { height: 39px; }
+  .auth-legal { margin-top: 10px; }
+}
+@media (max-width: 760px) and (max-height: 650px) {
+  .app-shell { padding: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }

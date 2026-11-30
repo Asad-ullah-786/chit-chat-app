@@ -17,6 +17,8 @@ let activeChatId = null;
 let activeMessages = [];
 let conversationChannel = null;
 let inboxChannel = null;
+let conversationOpenSequence = 0;
+let realtimeDisconnectPromise = null;
 let typingTimeout = null;
 let searchTimeout = null;
 let searchSequence = 0;
@@ -789,7 +791,21 @@ function updatePresence() {
   renderChatList();
 }
 
-function connectRealtime(conversationId) {
+async function connectRealtime(conversationId, openSequence) {
+  if (realtimeDisconnectPromise) await realtimeDisconnectPromise;
+  if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
+  const topic = `realtime:conversation:${conversationId}`;
+  if (conversationChannel?.topic === topic && conversationChannel.joinedOnce) return;
+  if (conversationChannel) {
+    const previousChannel = conversationChannel;
+    conversationChannel = null;
+    await supabase.removeChannel(previousChannel);
+  }
+  if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
+  const existingChannel = supabase.getChannels().find((item) => item.topic === topic);
+  if (existingChannel) await supabase.removeChannel(existingChannel);
+  if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
+
   const channel = supabase
     .channel(`conversation:${conversationId}`, {
       config: { private: true, presence: { key: currentUser.id } },
@@ -824,8 +840,18 @@ function connectRealtime(conversationId) {
   conversationChannel = channel;
 }
 
-function connectInboxRealtime() {
-  if (inboxChannel) void supabase.removeChannel(inboxChannel);
+async function connectInboxRealtime() {
+  if (realtimeDisconnectPromise) await realtimeDisconnectPromise;
+  const topic = `realtime:inbox:${currentUser.id}`;
+  if (inboxChannel?.topic === topic && inboxChannel.joinedOnce) return;
+  if (inboxChannel) {
+    const previousChannel = inboxChannel;
+    inboxChannel = null;
+    await supabase.removeChannel(previousChannel);
+  }
+  const existingChannel = supabase.getChannels().find((item) => item.topic === topic);
+  if (existingChannel) await supabase.removeChannel(existingChannel);
+
   inboxChannel = supabase
     .channel(`inbox:${currentUser.id}`, { config: { private: true } })
     .on("postgres_changes", {
@@ -866,6 +892,11 @@ function connectInboxRealtime() {
 async function openConversation(conversationId) {
   const conversation = conversations.find((item) => item.id === conversationId);
   if (!conversation) return;
+  if (activeChatId === conversationId && conversationChannel?.joinedOnce) {
+    appShell.classList.add("mobile-chat-open");
+    return;
+  }
+  const openSequence = ++conversationOpenSequence;
   $("#chatFeedback").hidden = true;
   const previousConversation = conversations.find((item) => item.id === activeChatId);
   if (previousConversation && previousConversation.id !== conversationId) {
@@ -874,9 +905,11 @@ async function openConversation(conversationId) {
   activeChatId = conversationId;
   activeMessages = [];
   if (conversationChannel) {
-    await supabase.removeChannel(conversationChannel);
+    const previousChannel = conversationChannel;
     conversationChannel = null;
+    await supabase.removeChannel(previousChannel);
   }
+  if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
 
   const user = conversation.otherUser;
   setAvatar($("#recipientAvatar"), user, "header-avatar");
@@ -905,11 +938,12 @@ async function openConversation(conversationId) {
     displayError(error, "Could not load messages");
     return;
   }
-  if (activeChatId !== conversationId) return;
+  if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
   activeMessages = data || [];
   renderMessages();
   await markConversationRead(conversationId);
-  connectRealtime(conversationId);
+  if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
+  await connectRealtime(conversationId, openSequence);
   $("#messageInput").focus({ preventScroll: true });
 }
 
@@ -982,7 +1016,7 @@ async function startApp(user, accessToken) {
   $("#peopleFeedback").hidden = true;
 
   try {
-    connectInboxRealtime();
+    await connectInboxRealtime();
     await Promise.all([loadConversations(), loadFriendRequests()]);
     if (conversations.length) await openConversation(conversations[0].id);
     else renderEmptyConversation();
@@ -1013,14 +1047,17 @@ async function handleLogout() {
 }
 
 async function disconnectRealtime() {
+  if (realtimeDisconnectPromise) return realtimeDisconnectPromise;
   window.clearTimeout(typingTimeout);
-  if (supabase && conversationChannel) {
-    await supabase.removeChannel(conversationChannel);
-    conversationChannel = null;
-  }
-  if (supabase && inboxChannel) {
-    await supabase.removeChannel(inboxChannel);
-    inboxChannel = null;
+  const channels = [conversationChannel, inboxChannel].filter(Boolean);
+  conversationChannel = null;
+  inboxChannel = null;
+  if (!supabase || channels.length === 0) return;
+  realtimeDisconnectPromise = Promise.all(channels.map((channel) => supabase.removeChannel(channel)));
+  try {
+    await realtimeDisconnectPromise;
+  } finally {
+    realtimeDisconnectPromise = null;
   }
 }
 
@@ -1107,7 +1144,7 @@ async function initialize() {
     }
     if (event === "SIGNED_OUT") {
       window.setTimeout(() => {
-        void disconnectRealtime();
+        void disconnectRealtime().catch((error) => console.error("Could not disconnect realtime channels.", error));
         currentUser = null;
         conversations = [];
         friendRequests = [];

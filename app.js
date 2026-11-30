@@ -1092,7 +1092,7 @@ async function handleCallSignal(payload) {
 }
 
 async function startCall(kind) {
-  if (!activeChatId || !conversationChannel?.joinedOnce || activeCall || incomingCall) return;
+  if (!activeChatId || conversationChannel?.state !== "joined" || activeCall || incomingCall) return;
   if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) {
     showChatFeedback("Voice and video calls are not supported by this browser.");
     return;
@@ -1225,7 +1225,10 @@ async function connectRealtime(conversationId, openSequence) {
   if (realtimeDisconnectPromise) await realtimeDisconnectPromise;
   if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
   const topic = `realtime:conversation:${conversationId}`;
-  if (conversationChannel?.topic === topic && conversationChannel.joinedOnce) return;
+  if (
+    conversationChannel?.topic === topic
+    && ["joining", "joined"].includes(conversationChannel.state)
+  ) return;
   if (conversationChannel) {
     const previousChannel = conversationChannel;
     conversationChannel = null;
@@ -1302,7 +1305,7 @@ async function connectRealtime(conversationId, openSequence) {
 async function connectInboxRealtime() {
   if (realtimeDisconnectPromise) await realtimeDisconnectPromise;
   const topic = `realtime:inbox:${currentUser.id}`;
-  if (inboxChannel?.topic === topic && inboxChannel.joinedOnce) return;
+  if (inboxChannel?.topic === topic && ["joining", "joined"].includes(inboxChannel.state)) return;
   if (inboxChannel) {
     const previousChannel = inboxChannel;
     inboxChannel = null;
@@ -1351,7 +1354,10 @@ async function connectInboxRealtime() {
 async function openConversation(conversationId) {
   const conversation = conversations.find((item) => item.id === conversationId);
   if (!conversation) return;
-  if (activeChatId === conversationId && conversationChannel?.joinedOnce) {
+  if (
+    activeChatId === conversationId
+    && ["joining", "joined"].includes(conversationChannel?.state)
+  ) {
     appShell.classList.add("mobile-chat-open");
     return;
   }

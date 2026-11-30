@@ -28,8 +28,12 @@ let pendingAttachment = null;
 let activeCall = null;
 let incomingCall = null;
 let callTimeout = null;
+let showingArchived = false;
+let hasOlderMessages = false;
+let loadingOlderMessages = false;
 const earlyCallCandidates = new Map();
-const messageColumns = "id, conversation_id, sender_id, body, created_at, edited_at, reply_to, attachment_path, attachment_name, attachment_mime, attachment_size";
+const messagePageSize = 50;
+const messageColumns = "id, conversation_id, sender_id, body, created_at, edited_at, reply_to, attachment_path, attachment_name, attachment_mime, attachment_size, sender:profiles!messages_sender_id_fkey(id, display_name, username, avatar_path)";
 const messageEmojis = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 const allowedAttachmentTypes = new Set([
   "image/jpeg", "image/png", "image/webp", "image/gif",
@@ -70,7 +74,10 @@ function normalizeUsername(value) {
 }
 
 function chatNameMarkup(user) {
-  return `<span class="chat-name"><strong>${escapeHtml(user.display_name)}</strong>${user.username ? `<span class="chat-handle">@${escapeHtml(user.username)}</span>` : ""}</span>`;
+  const detail = user.isGroup
+    ? `<span class="chat-group-size">${user.memberCount} members</span>`
+    : user.username ? `<span class="chat-handle">@${escapeHtml(user.username)}</span>` : "";
+  return `<span class="chat-name"><strong>${escapeHtml(user.display_name)}</strong>${detail}</span>`;
 }
 
 function avatarColor(userId) {
@@ -311,6 +318,11 @@ function openProfileSettings(event) {
   $("#profileUsernameInput").value = currentUser.username;
   $("#profileBioInput").value = currentUser.bio || "";
   $("#darkModeToggle").checked = document.documentElement.dataset.theme === "dark";
+  const notificationsToggle = $("#browserNotificationsToggle");
+  notificationsToggle.disabled = !("Notification" in window) || Notification.permission === "denied";
+  notificationsToggle.checked = "Notification" in window
+    && Notification.permission === "granted"
+    && localStorage.getItem(`chitchat-notifications:${currentUser.id}`) === "enabled";
   $("#profileFeedback").textContent = "";
   $("#profileFeedback").classList.remove("error");
   $("#passwordChangeFeedback").textContent = "";
@@ -408,13 +420,13 @@ async function saveProfile(event) {
       if (uploadError) throw uploadError;
     }
 
-    const updates = { display_name: name, username };
+    const updates = { display_name: name, username, bio };
     if (uploadedAvatarPath) updates.avatar_path = uploadedAvatarPath;
     const { data, error } = await supabase
       .from("profiles")
       .update(updates)
       .eq("id", currentUser.id)
-      .select("username, display_name, avatar_path")
+      .select("username, display_name, avatar_path, bio")
       .single();
     if (error) throw error;
     profileSaved = true;
@@ -423,15 +435,8 @@ async function saveProfile(event) {
       display_name: data.display_name,
       username: data.username,
       avatar_path: data.avatar_path || null,
+      bio: data.bio || "",
     };
-    const { data: authData, error: metadataError } = await supabase.auth.updateUser({
-      data: {
-        display_name: name,
-        avatar_path: data.avatar_path || null,
-        bio,
-      },
-    });
-    if (!metadataError) currentUser.bio = authData.user.user_metadata?.bio || "";
     $("#accountName").textContent = currentUser.display_name;
     $("#accountUsername").textContent = `@${currentUser.username}`;
     setAvatar($("#accountAvatar"), currentUser, "avatar-user profile-avatar-button");
@@ -449,13 +454,7 @@ async function saveProfile(event) {
       avatarPreviewObjectUrl = null;
     }
     $("#avatarInput").value = "";
-    setSettingsFeedback(
-      "#profileFeedback",
-      metadataError
-        ? `Profile saved, but the bio couldn't be saved: ${metadataError.message}`
-        : "Profile updated.",
-      Boolean(metadataError),
-    );
+    setSettingsFeedback("#profileFeedback", "Profile updated.");
   } catch (error) {
     if (uploadedAvatarPath && !profileSaved) {
       const { error: cleanupError } = await supabase.storage.from("avatars").remove([uploadedAvatarPath]);
@@ -533,10 +532,18 @@ async function loadConversations() {
       username: row.other_username,
       avatar_path: row.other_avatar_path,
       online: false,
+      isGroup: row.is_group,
+      memberCount: Number(row.group_member_count || 0),
     },
     lastMessage: row.last_message || "",
     lastMessageAt: row.last_message_at,
     unread: Number(row.unread_count || 0),
+    isPinned: row.is_pinned,
+    isArchived: row.is_archived,
+    isMuted: row.is_muted,
+    otherLastReadAt: row.other_last_read_at,
+    myLastReadAt: row.my_last_read_at,
+    isGroup: row.is_group,
   }));
   renderChatList();
 }
@@ -561,18 +568,27 @@ async function loadFriendRequests() {
 function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
   const existing = conversations.filter((conversation) => {
     const preview = `${conversation.otherUser.display_name} ${conversation.otherUser.username || ""} ${conversation.lastMessage}`.toLowerCase();
-    return !filter || preview.includes(filter);
+    return conversation.isArchived === showingArchived && (!filter || preview.includes(filter));
   });
-  const results = filter.length >= 2
+  const results = !showingArchived && filter.length >= 2
     ? searchResults.filter((profile) => !conversations.some((conversation) => conversation.otherUser.id === profile.id))
     : [];
-  const unreadTotal = conversations.reduce((total, conversation) => total + conversation.unread, 0);
+  const unreadTotal = conversations
+    .filter((conversation) => !conversation.isArchived)
+    .reduce((total, conversation) => total + conversation.unread, 0);
+  const archivedCount = conversations.filter((conversation) => conversation.isArchived).length;
   $("#inboxCount").textContent = unreadTotal;
-  $("#inboxCount").hidden = unreadTotal === 0;
-  $("#markReadButton").hidden = unreadTotal === 0;
+  $("#inboxCount").hidden = showingArchived || unreadTotal === 0;
+  $("#markReadButton").hidden = showingArchived || unreadTotal === 0;
+  $("#archivedToggle").textContent = showingArchived ? "Back to inbox" : `Archived${archivedCount ? ` (${archivedCount})` : ""}`;
+  $("#archivedToggle").setAttribute("aria-pressed", String(showingArchived));
+  $("#navInbox").classList.toggle("active", !showingArchived);
+  $("#navArchived").classList.toggle("active", showingArchived);
+  $("#navArchived").setAttribute("aria-pressed", String(showingArchived));
+  $(".section-heading h1").childNodes[0].textContent = showingArchived ? "Archived " : "Inbox ";
   chatList.innerHTML = "";
 
-  if (friendRequests.length) {
+  if (friendRequests.length && !showingArchived) {
     const heading = document.createElement("div");
     heading.className = "list-section-heading";
     heading.innerHTML = `<span>Friend requests</span><span class="request-count">${friendRequests.length}</span>`;
@@ -606,11 +622,13 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
   }
 
   existing.forEach((conversation) => {
+    const shell = document.createElement("div");
+    shell.className = "chat-row-shell";
+    shell.setAttribute("role", "listitem");
     const button = document.createElement("button");
     const user = conversation.otherUser;
     button.type = "button";
     button.className = `chat-row${conversation.id === activeChatId ? " active" : ""}`;
-    button.setAttribute("role", "listitem");
     button.setAttribute("aria-label", `Chat with ${user.display_name}`);
     button.innerHTML = `
       <span class="chat-avatar-wrap">
@@ -622,7 +640,25 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
         <span class="chat-preview-line"><span class="chat-preview">${escapeHtml(conversation.lastMessage || "Start a conversation")}</span>${conversation.unread ? `<span class="unread-badge">${conversation.unread}</span>` : ""}</span>
       </span>`;
     button.addEventListener("click", () => { void openConversation(conversation.id); });
-    chatList.appendChild(button);
+    const menu = document.createElement("details");
+    menu.className = "chat-row-menu";
+    menu.innerHTML = `
+      <summary aria-label="Conversation options for ${escapeHtml(user.display_name)}" title="Conversation options">•••</summary>
+      <div class="chat-row-menu-items">
+        <button type="button" data-conversation-action="isPinned">${conversation.isPinned ? "Unpin chat" : "Pin chat"}</button>
+        <button type="button" data-conversation-action="isArchived">${conversation.isArchived ? "Move to inbox" : "Archive chat"}</button>
+        <button type="button" data-conversation-action="isMuted">${conversation.isMuted ? "Unmute chat" : "Mute notifications"}</button>
+        ${conversation.isGroup ? '<button type="button" data-conversation-action="leaveGroup">Leave group</button>' : ""}
+      </div>`;
+    menu.addEventListener("click", (event) => {
+      const actionButton = event.target.closest("button[data-conversation-action]");
+      if (!actionButton) return;
+      event.preventDefault();
+      menu.open = false;
+      void updateConversationPreference(conversation, actionButton.dataset.conversationAction);
+    });
+    shell.append(button, menu);
+    chatList.appendChild(shell);
   });
 
   results.forEach((profile) => {
@@ -653,12 +689,56 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
     chatList.appendChild(button);
   });
 
-  if (!existing.length && !results.length && !friendRequests.length) {
+  if (!existing.length && !results.length && (!friendRequests.length || showingArchived)) {
     const message = filter
       ? "No people or chats found. Try their @username or display name."
+      : showingArchived
+        ? "No archived conversations. Use a conversation menu to archive a chat."
       : "No conversations yet. Choose Add people to find someone.";
     chatList.innerHTML = `<div class="empty-search">${escapeHtml(message)}</div>`;
   }
+}
+
+async function updateConversationPreference(conversation, preference) {
+  if (preference === "leaveGroup" && conversation.isGroup) {
+    if (!window.confirm(`Leave "${conversation.otherUser.display_name}"?`)) return;
+    const { error } = await supabase.rpc("leave_group_conversation", {
+      target_conversation_id: conversation.id,
+    });
+    if (error) {
+      showPeopleFeedback(error.message || "Couldn't leave this group.", true);
+      return;
+    }
+    if (activeChatId === conversation.id) {
+      conversationOpenSequence += 1;
+      if (conversationChannel) await supabase.removeChannel(conversationChannel);
+      conversationChannel = null;
+      activeChatId = null;
+      renderEmptyConversation();
+    }
+    await loadConversations();
+    showPeopleFeedback(`You left "${conversation.otherUser.display_name}".`);
+    return;
+  }
+  if (!["isPinned", "isArchived", "isMuted"].includes(preference)) return;
+  const column = {
+    isPinned: "is_pinned",
+    isArchived: "is_archived",
+    isMuted: "is_muted",
+  }[preference];
+  const { data, error } = await supabase
+    .from("conversation_participants")
+    .update({ [column]: !conversation[preference] })
+    .eq("conversation_id", conversation.id)
+    .eq("user_id", currentUser.id)
+    .select(column)
+    .single();
+  if (error) {
+    showPeopleFeedback(error.message || "Couldn't update this conversation.", true);
+    return;
+  }
+  conversation[preference] = data[column];
+  renderChatList();
 }
 
 async function searchProfiles(query) {
@@ -735,6 +815,74 @@ function showPeopleFeedback(message, isError = false) {
   feedback.hidden = false;
 }
 
+async function updateBrowserNotifications(event) {
+  const toggle = event.currentTarget;
+  const storageKey = `chitchat-notifications:${currentUser.id}`;
+  if (!("Notification" in window)) {
+    toggle.checked = false;
+    setSettingsFeedback("#profileFeedback", "This browser does not support desktop notifications.", true);
+    return;
+  }
+  try {
+    if (toggle.checked && Notification.permission !== "granted") {
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted") {
+        toggle.checked = false;
+        localStorage.removeItem(storageKey);
+        setSettingsFeedback("#profileFeedback", "Browser notification permission was not granted.", true);
+        return;
+      }
+    }
+    if (toggle.checked) localStorage.setItem(storageKey, "enabled");
+    else localStorage.removeItem(storageKey);
+    setSettingsFeedback(
+      "#profileFeedback",
+      toggle.checked ? "Desktop message notifications enabled." : "Desktop message notifications disabled.",
+    );
+  } catch (error) {
+    toggle.checked = false;
+    setSettingsFeedback("#profileFeedback", error.message || "Couldn't update notification settings.", true);
+  }
+}
+
+function notifyIncomingMessage(message) {
+  if (
+    !message
+    || !currentUser
+    || message.sender_id === currentUser.id
+    || message.conversation_id === activeChatId
+    || !document.hidden
+    || !("Notification" in window)
+    || Notification.permission !== "granted"
+    || localStorage.getItem(`chitchat-notifications:${currentUser.id}`) !== "enabled"
+  ) return;
+  const conversation = conversations.find((item) => item.id === message.conversation_id);
+  if (conversation?.isMuted) return;
+  let notification;
+  try {
+    notification = new Notification(conversation?.otherUser.display_name || "New ChitChat message", {
+      body: message.body || "Sent an attachment",
+      icon: "/favicon.svg",
+      tag: `chitchat-${message.conversation_id}`,
+    });
+  } catch (error) {
+    console.warn("Could not display a browser notification.", error);
+    return;
+  }
+  notification.onclick = () => {
+    window.focus();
+    void loadConversations()
+      .then(() => {
+        if (conversations.some((item) => item.id === message.conversation_id)) {
+          return openConversation(message.conversation_id);
+        }
+        return undefined;
+      })
+      .then(() => appShell.classList.add("mobile-chat-open"))
+      .catch((error) => console.error("Could not open the notified conversation.", error));
+  };
+}
+
 function renderAttachmentMarkup(message) {
   const name = escapeHtml(message.attachment_name || "Attachment");
   if (!message.attachment_url) {
@@ -798,13 +946,17 @@ async function hydrateMessages(messages) {
 async function loadMessageReactions() {
   const messageIds = activeMessages.map((message) => message.id);
   if (!messageIds.length) return;
-  const { data, error } = await supabase
-    .from("message_reactions")
-    .select("id, message_id, user_id, emoji")
-    .in("message_id", messageIds);
-  if (error) throw error;
+  const reactions = [];
+  for (let offset = 0; offset < messageIds.length; offset += 100) {
+    const { data, error } = await supabase
+      .from("message_reactions")
+      .select("id, message_id, user_id, emoji")
+      .in("message_id", messageIds.slice(offset, offset + 100));
+    if (error) throw error;
+    reactions.push(...(data || []));
+  }
   const reactionsByMessage = new Map();
-  (data || []).forEach((reaction) => {
+  reactions.forEach((reaction) => {
     const items = reactionsByMessage.get(reaction.message_id) || [];
     items.push(reaction);
     reactionsByMessage.set(reaction.message_id, items);
@@ -815,7 +967,7 @@ async function loadMessageReactions() {
   }));
 }
 
-function renderMessages() {
+function renderMessages({ scrollToBottom = true } = {}) {
   messagesNode.innerHTML = "";
   if (activeMessages.length) {
     const divider = document.createElement("div");
@@ -829,13 +981,17 @@ function renderMessages() {
 
   activeMessages.forEach((message, index) => {
     const mine = message.sender_id === currentUser.id;
-    const otherUser = conversations.find((conversation) => conversation.id === activeChatId)?.otherUser;
+    const conversation = conversations.find((item) => item.id === activeChatId);
+    const otherUser = message.sender || conversation?.otherUser;
+    const seen = mine
+      && conversation?.otherLastReadAt
+      && new Date(conversation.otherLastReadAt) >= new Date(message.created_at);
     const reply = activeMessages.find((item) => item.id === message.reply_to);
     const row = document.createElement("div");
     row.className = `message-row${mine ? " mine" : ""}`;
     row.dataset.messageId = message.id;
     const replyMarkup = message.reply_to
-      ? `<div class="reply-preview"><strong>${escapeHtml(reply?.sender_id === currentUser.id ? "You" : otherUser?.display_name || "Message")}</strong><span>${escapeHtml(reply?.body || reply?.attachment_name || "Replied message")}</span></div>`
+      ? `<div class="reply-preview"><strong>${escapeHtml(reply?.sender_id === currentUser.id ? "You" : reply?.sender?.display_name || otherUser?.display_name || "Message")}</strong><span>${escapeHtml(reply?.body || reply?.attachment_name || "Replied message")}</span></div>`
       : "";
     const bodyMarkup = message.body
       ? `<div class="message-bubble">${replyMarkup}${escapeHtml(message.body)}</div>`
@@ -855,13 +1011,15 @@ function renderMessages() {
         ${contentMarkup}
         ${actionsMarkup}
         ${renderMessageReactions(message)}
-        <div class="message-meta"><time datetime="${escapeHtml(message.created_at)}">${escapeHtml(formatTime(message.created_at))}</time>${message.edited_at ? "<span>edited</span>" : ""}${mine ? '<span class="message-status" aria-label="Sent">✓✓</span>' : ""}</div>
+        ${conversation?.isGroup && !mine ? `<span class="group-sender-name">${escapeHtml(message.sender?.display_name || "Member")}</span>` : ""}
+        <div class="message-meta"><time datetime="${escapeHtml(message.created_at)}">${escapeHtml(formatTime(message.created_at))}</time>${message.edited_at ? "<span>edited</span>" : ""}${mine ? `<span class="message-status${seen ? " seen" : ""}" aria-label="${seen ? "Seen" : "Sent"}">${seen ? "✓✓" : "✓"}</span>` : ""}</div>
       </div>`;
     row.style.animationDelay = `${Math.min(index, 6) * 18}ms`;
     messagesNode.appendChild(row);
   });
   $("#conversationIntro").hidden = activeMessages.length > 0;
-  requestAnimationFrame(() => { messageArea.scrollTop = messageArea.scrollHeight; });
+  $("#loadOlderButton").hidden = !hasOlderMessages;
+  if (scrollToBottom) requestAnimationFrame(() => { messageArea.scrollTop = messageArea.scrollHeight; });
 }
 
 function updateReplyBanner() {
@@ -913,16 +1071,112 @@ function renderEmptyConversation() {
   renderMessages();
 }
 
+function openGroupCreator() {
+  const friends = conversations.filter((conversation) => !conversation.isGroup);
+  const list = $("#groupFriendsList");
+  list.replaceChildren();
+  $("#groupFeedback").textContent = "";
+  $("#groupFeedback").classList.remove("error");
+  $("#groupNameInput").value = "";
+  if (!friends.length) {
+    list.innerHTML = '<p class="empty-search">Add and accept friend requests before creating a group.</p>';
+  } else {
+    friends.forEach((conversation) => {
+      const friend = conversation.otherUser;
+      const label = document.createElement("label");
+      label.className = "group-friend-option";
+      label.innerHTML = `
+        <input type="checkbox" name="groupMember" value="${escapeHtml(friend.id)}" />
+        ${avatarMarkup(friend, "chat-avatar")}
+        <span class="group-friend-copy"><strong>${escapeHtml(friend.display_name)}</strong><span>@${escapeHtml(friend.username || "")}</span></span>`;
+      list.appendChild(label);
+    });
+  }
+  $("#groupModal").hidden = false;
+  $("#groupNameInput").focus();
+}
+
+function closeGroupCreator() {
+  $("#groupModal").hidden = true;
+  $("#groupForm").reset();
+}
+
+async function createGroup(event) {
+  event.preventDefault();
+  const name = $("#groupNameInput").value.trim();
+  const memberIds = Array.from($("#groupFriendsList").querySelectorAll('input[name="groupMember"]:checked'))
+    .map((input) => input.value);
+  const feedback = $("#groupFeedback");
+  if (!name || Array.from(name).length > 60) {
+    feedback.textContent = "Enter a group name between 1 and 60 characters.";
+    feedback.classList.add("error");
+    return;
+  }
+  if (memberIds.length < 2) {
+    feedback.textContent = "Choose at least two friends to create a group.";
+    feedback.classList.add("error");
+    return;
+  }
+  const button = $("#createGroupSubmit");
+  button.disabled = true;
+  feedback.textContent = "";
+  feedback.classList.remove("error");
+  try {
+    const { data: conversationId, error } = await supabase.rpc("create_group_conversation", {
+      target_name: name,
+      target_user_ids: memberIds,
+    });
+    if (error) throw error;
+    await loadConversations();
+    closeGroupCreator();
+    await openConversation(conversationId);
+    showPeopleFeedback(`Group "${name}" created.`);
+  } catch (error) {
+    feedback.textContent = error.message || "Couldn't create this group.";
+    feedback.classList.add("error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function broadcastReadReceipt(conversationId, lastReadAt) {
+  const conversation = conversations.find((item) => item.id === conversationId);
+  if (conversation?.isGroup || activeChatId !== conversationId || conversationChannel?.state !== "joined") return;
+  try {
+    const result = await conversationChannel.send({
+      type: "broadcast",
+      event: "read-receipt",
+      payload: {
+        conversation_id: conversationId,
+        user_id: currentUser.id,
+        last_read_at: lastReadAt,
+      },
+    });
+    if (result.status !== "ok") console.warn(`Could not broadcast a read receipt (${result.status}).`);
+  } catch (error) {
+    console.warn("Could not broadcast a read receipt.", error);
+  }
+}
+
 async function markConversationRead(conversationId) {
+  const lastReadAt = new Date().toISOString();
   const { error } = await supabase
     .from("conversation_participants")
-    .update({ last_read_at: new Date().toISOString() })
+    .update({ last_read_at: lastReadAt })
     .eq("conversation_id", conversationId)
     .eq("user_id", currentUser.id);
-  if (error) console.error("Could not mark conversation as read.", error);
+  if (error) {
+    console.error("Could not mark conversation as read.", error);
+    if (activeChatId === conversationId) showChatFeedback("Your messages loaded, but the read receipt could not be updated.");
+    return;
+  }
   const conversation = conversations.find((item) => item.id === conversationId);
-  if (conversation) conversation.unread = 0;
+  if (conversation) {
+    conversation.unread = 0;
+    conversation.myLastReadAt = lastReadAt;
+  }
   renderChatList();
+  await broadcastReadReceipt(conversationId, lastReadAt);
 }
 
 function updatePresence() {
@@ -934,7 +1188,9 @@ function updatePresence() {
   const activeConversation = conversations.find((conversation) => conversation.id === activeChatId);
   if (activeConversation) activeConversation.otherUser.online = online;
   $("#statusDot").classList.toggle("offline", !online);
-  $("#recipientStatus").textContent = online ? "Active now" : "Away";
+  $("#recipientStatus").textContent = activeConversation?.isGroup
+    ? `${activeConversation.otherUser.memberCount} members · ${others.length} online`
+    : online ? "Active now" : "Away";
   $("#typingRow").hidden = !typing;
   renderChatList();
 }
@@ -1023,7 +1279,9 @@ async function applyQueuedCallCandidates(call) {
 
 async function handleCallSignal(payload) {
   if (!currentUser) return;
-  const otherUser = conversations.find((item) => item.id === activeChatId)?.otherUser;
+  const activeConversation = conversations.find((item) => item.id === activeChatId);
+  if (activeConversation?.isGroup) return;
+  const otherUser = activeConversation?.otherUser;
   if (
     !payload
     || payload.conversation_id !== activeChatId
@@ -1093,6 +1351,10 @@ async function handleCallSignal(payload) {
 
 async function startCall(kind) {
   if (!activeChatId || conversationChannel?.state !== "joined" || activeCall || incomingCall) return;
+  if (conversations.find((item) => item.id === activeChatId)?.isGroup) {
+    showChatFeedback("Voice and video calls are currently available in direct chats only.");
+    return;
+  }
   if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) {
     showChatFeedback("Voice and video calls are not supported by this browser.");
     return;
@@ -1280,6 +1542,19 @@ async function connectRealtime(conversationId, openSequence) {
         .then(renderMessages)
         .catch((error) => console.error("Could not refresh message reactions.", error));
     })
+    .on("broadcast", { event: "read-receipt" }, ({ payload }) => {
+      const peerId = conversations.find((item) => item.id === conversationId)?.otherUser.id;
+      if (
+        !payload
+        || payload.conversation_id !== conversationId
+        || payload.user_id !== peerId
+        || typeof payload.last_read_at !== "string"
+      ) return;
+      const activeConversation = conversations.find((item) => item.id === conversationId);
+      if (!activeConversation) return;
+      activeConversation.otherLastReadAt = payload.last_read_at;
+      renderMessages();
+    })
     .on("broadcast", { event: "call-signal" }, ({ payload }) => {
       void handleCallSignal(payload).catch((error) => {
         console.error("Could not process call signaling.", error);
@@ -1291,6 +1566,10 @@ async function connectRealtime(conversationId, openSequence) {
       if (status === "SUBSCRIBED") {
         try {
           await channel.track({ user_id: currentUser.id, typing: false });
+          const conversation = conversations.find((item) => item.id === conversationId);
+          if (conversation?.myLastReadAt) {
+            void broadcastReadReceipt(conversationId, conversation.myLastReadAt);
+          }
         } catch (error) {
           console.error("Could not publish conversation presence.", error);
         }
@@ -1321,6 +1600,7 @@ async function connectInboxRealtime() {
       schema: "public",
       table: "messages",
     }, (payload) => {
+      notifyIncomingMessage(payload.new);
       void loadConversations().catch((error) => console.error("Could not refresh the inbox.", error));
       if (payload.new.conversation_id === activeChatId && payload.new.sender_id !== currentUser.id) {
         void markConversationRead(activeChatId);
@@ -1378,6 +1658,8 @@ async function openConversation(conversationId) {
   }
   activeChatId = conversationId;
   activeMessages = [];
+  hasOlderMessages = false;
+  loadingOlderMessages = false;
   if (conversationChannel) {
     const previousChannel = conversationChannel;
     conversationChannel = null;
@@ -1390,7 +1672,9 @@ async function openConversation(conversationId) {
   setAvatar($("#introAvatar"), user, "intro-avatar");
   setAvatar($("#typingAvatar"), user, "typing-avatar");
   $("#recipientName").textContent = user.display_name;
-  $("#recipientStatus").textContent = "Connecting...";
+  $("#recipientStatus").textContent = conversation.isGroup
+    ? `${conversation.otherUser.memberCount} members`
+    : "Connecting...";
   $("#statusDot").classList.add("offline");
   $("#introName").textContent = user.display_name;
   $("#introNote").textContent = `This is the beginning of your conversation with ${user.display_name.split(" ")[0]}.`;
@@ -1399,8 +1683,10 @@ async function openConversation(conversationId) {
   $("#sendMessageButton").disabled = false;
   $("#attachmentButton").disabled = false;
   $("#emojiButton").disabled = false;
-  $("#voiceCallButton").disabled = false;
-  $("#videoCallButton").disabled = false;
+  $("#voiceCallButton").disabled = conversation.isGroup;
+  $("#videoCallButton").disabled = conversation.isGroup;
+  $("#voiceCallButton").title = conversation.isGroup ? "Calls are available in direct chats" : "Voice call";
+  $("#videoCallButton").title = conversation.isGroup ? "Calls are available in direct chats" : "Video call";
   $("#typingRow").hidden = true;
   renderMessages();
   renderChatList();
@@ -1412,22 +1698,63 @@ async function openConversation(conversationId) {
     .eq("conversation_id", conversationId)
     .order("created_at", { ascending: false })
     .order("id", { ascending: false })
-    .limit(200);
+    .limit(messagePageSize);
   if (error) {
     displayError(error, "Could not load messages");
     return;
   }
   if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
+  hasOlderMessages = (data || []).length === messagePageSize;
   const hydratedMessages = await hydrateMessages([...(data || [])].reverse());
   if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
   activeMessages = hydratedMessages;
   await loadMessageReactions();
   if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
   renderMessages();
-  await markConversationRead(conversationId);
-  if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
   await connectRealtime(conversationId, openSequence);
+  if (openSequence !== conversationOpenSequence || activeChatId !== conversationId) return;
+  await markConversationRead(conversationId);
   $("#messageInput").focus({ preventScroll: true });
+}
+
+async function loadOlderMessages() {
+  if (!activeChatId || !hasOlderMessages || loadingOlderMessages || !activeMessages.length) return;
+  const conversationId = activeChatId;
+  const firstMessage = activeMessages[0];
+  const previousHeight = messageArea.scrollHeight;
+  loadingOlderMessages = true;
+  $("#loadOlderButton").hidden = false;
+  $("#loadOlderButton").disabled = true;
+  $("#loadOlderButton").textContent = "Loading earlier messages…";
+  try {
+    const { data, error } = await supabase
+      .from("messages")
+      .select(messageColumns)
+      .eq("conversation_id", conversationId)
+      .or(`created_at.lt.${firstMessage.created_at},and(created_at.eq.${firstMessage.created_at},id.lt.${firstMessage.id})`)
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(messagePageSize);
+    if (error) throw error;
+    if (activeChatId !== conversationId) return;
+    const olderMessages = await hydrateMessages([...(data || [])].reverse());
+    if (activeChatId !== conversationId) return;
+    hasOlderMessages = (data || []).length === messagePageSize;
+    activeMessages = [...olderMessages, ...activeMessages];
+    await loadMessageReactions();
+    renderMessages({ scrollToBottom: false });
+    requestAnimationFrame(() => {
+      messageArea.scrollTop += messageArea.scrollHeight - previousHeight;
+    });
+  } catch (error) {
+    console.error("Could not load earlier messages.", error);
+    if (activeChatId === conversationId) showChatFeedback(error.message || "Couldn't load earlier messages.");
+  } finally {
+    loadingOlderMessages = false;
+    $("#loadOlderButton").disabled = false;
+    $("#loadOlderButton").textContent = "Load earlier messages";
+    $("#loadOlderButton").hidden = !hasOlderMessages;
+  }
 }
 
 async function sendMessage(text, file = pendingAttachment) {
@@ -1626,7 +1953,7 @@ async function startApp(user, accessToken) {
   if (currentUser && currentUser.id !== user.id) await disconnectRealtime();
   const { data: profile, error: profileError } = await supabase
     .from("profiles")
-    .select("username, display_name, avatar_path")
+    .select("username, display_name, avatar_path, bio")
     .eq("id", user.id)
     .single();
   if (profileError) throw profileError;
@@ -1635,7 +1962,7 @@ async function startApp(user, accessToken) {
     email: user.email,
     username: profile.username,
     display_name: profile.display_name,
-    bio: user.user_metadata?.bio || "",
+    bio: profile.bio || "",
     avatar_path: profile.avatar_path,
   };
   authScreen.hidden = true;
@@ -1648,13 +1975,15 @@ async function startApp(user, accessToken) {
   $("#sendMessageButton").disabled = true;
   $("#chatFeedback").hidden = true;
   $("#chatSearch").value = "";
+  showingArchived = false;
   searchResults = [];
   $("#peopleFeedback").hidden = true;
 
   try {
     await connectInboxRealtime();
     await Promise.all([loadConversations(), loadFriendRequests()]);
-    if (conversations.length) await openConversation(conversations[0].id);
+    const initialConversation = conversations.find((conversation) => !conversation.isArchived);
+    if (initialConversation) await openConversation(initialConversation.id);
     else renderEmptyConversation();
   } catch (error) {
     displayError(error, "Could not load conversations");
@@ -1796,6 +2125,10 @@ $("#composeButton").addEventListener("click", () => {
 });
 $("#settingsButton").addEventListener("click", openProfileSettings);
 $("#accountAvatar").addEventListener("click", openProfileSettings);
+$("#createGroupButton").addEventListener("click", openGroupCreator);
+$("#closeGroupButton").addEventListener("click", closeGroupCreator);
+$("#groupBackdrop").addEventListener("click", closeGroupCreator);
+$("#groupForm").addEventListener("submit", (event) => { void createGroup(event); });
 $("#closeSettingsButton").addEventListener("click", closeProfileSettings);
 $("#settingsBackdrop").addEventListener("click", closeProfileSettings);
 $("#profileForm").addEventListener("submit", (event) => { void saveProfile(event); });
@@ -1803,15 +2136,37 @@ $("#copyUsernameButton").addEventListener("click", () => { void copyUsername(); 
 $("#avatarInput").addEventListener("change", handleAvatarSelection);
 $("#changePasswordForm").addEventListener("submit", (event) => { void changePassword(event); });
 $("#darkModeToggle").addEventListener("change", (event) => { setDarkMode(event.currentTarget.checked); });
+$("#browserNotificationsToggle").addEventListener("change", (event) => { void updateBrowserNotifications(event); });
 $("#forgotPasswordButton").addEventListener("click", () => { void handleForgotPassword(); });
 $("#recoveryBackButton").addEventListener("click", () => { showAuth("login"); });
 $("#backButton").addEventListener("click", () => {
   appShell.classList.remove("mobile-chat-open");
   $("#messageInput").blur();
 });
+$("#archivedToggle").addEventListener("click", () => {
+  showingArchived = !showingArchived;
+  renderChatList();
+});
+$("#navInbox").addEventListener("click", () => {
+  showingArchived = false;
+  renderChatList();
+});
+$("#navPeople").addEventListener("click", () => {
+  showingArchived = false;
+  renderChatList();
+  $("#chatSearch").focus();
+});
+$("#navArchived").addEventListener("click", () => {
+  showingArchived = !showingArchived;
+  renderChatList();
+});
 $("#markReadButton").addEventListener("click", async () => {
-  const unread = conversations.filter((conversation) => conversation.unread > 0);
+  const unread = conversations.filter((conversation) => !conversation.isArchived && conversation.unread > 0);
   await Promise.all(unread.map((conversation) => markConversationRead(conversation.id)));
+});
+$("#loadOlderButton").addEventListener("click", () => { void loadOlderMessages(); });
+messageArea.addEventListener("scroll", () => {
+  if (messageArea.scrollTop <= 24) void loadOlderMessages();
 });
 $("#logoutButton").addEventListener("click", () => { void handleLogout(); });
 $("#loginTab").addEventListener("click", () => { authMode = "login"; updateAuthMode(); });

@@ -3,10 +3,15 @@ create table if not exists public.profiles (
   display_name text not null check (char_length(display_name) between 1 and 60),
   username text not null,
   avatar_path text,
+  bio text not null default '',
   created_at timestamptz not null default now()
 );
 alter table public.profiles add column if not exists avatar_path text;
 alter table public.profiles add column if not exists username text;
+alter table public.profiles add column if not exists bio text not null default '';
+alter table public.profiles drop constraint if exists profiles_bio_length;
+alter table public.profiles
+  add constraint profiles_bio_length check (char_length(bio) <= 160);
 
 do $$
 declare
@@ -62,11 +67,17 @@ create unique index if not exists profiles_username_unique
 
 create table if not exists public.conversations (
   id uuid primary key default gen_random_uuid(),
-  user_one uuid not null references public.profiles (id) on delete cascade,
-  user_two uuid not null references public.profiles (id) on delete cascade,
+  user_one uuid references public.profiles (id) on delete cascade,
+  user_two uuid references public.profiles (id) on delete cascade,
+  is_group boolean not null default false,
+  group_name text,
+  created_by uuid references public.profiles (id) on delete set null,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  constraint conversations_distinct_users check (user_one < user_two),
+  constraint conversations_members_shape check (
+    (is_group and user_one is null and user_two is null and group_name is not null and char_length(trim(group_name)) between 1 and 60)
+    or (not is_group and user_one is not null and user_two is not null and user_one < user_two and group_name is null)
+  ),
   constraint conversations_unique_pair unique (user_one, user_two)
 );
 
@@ -74,8 +85,17 @@ create table if not exists public.conversation_participants (
   conversation_id uuid not null references public.conversations (id) on delete cascade,
   user_id uuid not null references public.profiles (id) on delete cascade,
   last_read_at timestamptz not null default now(),
+  is_pinned boolean not null default false,
+  is_archived boolean not null default false,
+  is_muted boolean not null default false,
+  is_admin boolean not null default false,
   primary key (conversation_id, user_id)
 );
+alter table public.conversation_participants
+  add column if not exists is_pinned boolean not null default false,
+  add column if not exists is_archived boolean not null default false,
+  add column if not exists is_muted boolean not null default false,
+  add column if not exists is_admin boolean not null default false;
 
 create table if not exists public.friend_requests (
   id uuid primary key default gen_random_uuid(),
@@ -258,9 +278,9 @@ set search_path = public, pg_temp
 as $$
   select exists (
     select 1
-    from public.conversations c
-    where c.id = target_conversation_id
-      and auth.uid() in (c.user_one, c.user_two)
+    from public.conversation_participants cp
+    where cp.conversation_id = target_conversation_id
+      and cp.user_id = auth.uid()
   );
 $$;
 
@@ -362,6 +382,124 @@ begin
   on conflict (conversation_id, user_id) do nothing;
 
   return new_conversation_id;
+end;
+$$;
+
+create or replace function public.create_group_conversation(target_name text, target_user_ids uuid[])
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  requesting_user uuid := auth.uid();
+  member_ids uuid[];
+  new_conversation_id uuid;
+begin
+  if requesting_user is null then
+    raise exception 'Authentication required';
+  end if;
+  if char_length(trim(coalesce(target_name, ''))) not between 1 and 60 then
+    raise exception 'Group names must be between 1 and 60 characters';
+  end if;
+
+  select coalesce(array_agg(distinct member_id), array[]::uuid[])
+  into member_ids
+  from unnest(coalesce(target_user_ids, array[]::uuid[])) as requested(member_id)
+  where member_id is not null and member_id <> requesting_user;
+
+  if cardinality(member_ids) < 2 or cardinality(member_ids) > 49 then
+    raise exception 'Choose between 2 and 49 friends for a group';
+  end if;
+  if exists (
+    select 1
+    from unnest(member_ids) as requested(member_id)
+    where not exists (select 1 from public.profiles p where p.id = requested.member_id)
+  ) then
+    raise exception 'One or more selected members could not be found';
+  end if;
+  if exists (
+    select 1
+    from unnest(member_ids) as requested(member_id)
+    where not exists (
+      select 1
+      from public.friend_requests r
+      where r.status = 'accepted'
+        and (
+          (r.sender_id = requesting_user and r.recipient_id = requested.member_id)
+          or (r.sender_id = requested.member_id and r.recipient_id = requesting_user)
+        )
+    )
+  ) then
+    raise exception 'Groups can only include accepted friends';
+  end if;
+
+  insert into public.conversations (is_group, group_name, created_by)
+  values (true, trim(target_name), requesting_user)
+  returning id into new_conversation_id;
+
+  insert into public.conversation_participants (conversation_id, user_id, is_admin)
+  values (new_conversation_id, requesting_user, true);
+
+  insert into public.conversation_participants (conversation_id, user_id)
+  select new_conversation_id, member_id
+  from unnest(member_ids) as requested(member_id);
+
+  return new_conversation_id;
+end;
+$$;
+
+create or replace function public.leave_group_conversation(target_conversation_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  leaving_member_is_admin boolean;
+  replacement_admin uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'Authentication required';
+  end if;
+  if not exists (
+    select 1 from public.conversations c
+    where c.id = target_conversation_id and c.is_group
+  ) then
+    raise exception 'That group could not be found';
+  end if;
+
+  select cp.is_admin
+  into leaving_member_is_admin
+  from public.conversation_participants cp
+  where cp.conversation_id = target_conversation_id
+    and cp.user_id = auth.uid()
+  for update;
+  if not found then
+    raise exception 'You are not a member of this group';
+  end if;
+  if not exists (
+    select 1 from public.conversation_participants cp
+    where cp.conversation_id = target_conversation_id
+      and cp.user_id <> auth.uid()
+  ) then
+    raise exception 'The last group member cannot leave yet';
+  end if;
+
+  if leaving_member_is_admin then
+    select cp.user_id into replacement_admin
+    from public.conversation_participants cp
+    where cp.conversation_id = target_conversation_id
+      and cp.user_id <> auth.uid()
+    order by cp.user_id
+    limit 1;
+    update public.conversation_participants
+    set is_admin = true
+    where conversation_id = target_conversation_id and user_id = replacement_admin;
+  end if;
+
+  delete from public.conversation_participants
+  where conversation_id = target_conversation_id and user_id = auth.uid();
 end;
 $$;
 
@@ -529,7 +667,14 @@ returns table (
   other_avatar_path text,
   last_message text,
   last_message_at timestamptz,
-  unread_count bigint
+  unread_count bigint,
+  is_pinned boolean,
+  is_archived boolean,
+  is_muted boolean,
+  other_last_read_at timestamptz,
+  my_last_read_at timestamptz,
+  is_group boolean,
+  group_member_count bigint
 )
 language sql
 stable
@@ -538,21 +683,26 @@ set search_path = public, pg_temp
 as $$
   select
     c.id,
-    other_profile.id,
-    other_profile.display_name,
-    other_profile.username,
-    other_profile.avatar_path,
+    case when c.is_group then c.id else other_member.user_id end,
+    case when c.is_group then c.group_name else other_profile.display_name end,
+    case when c.is_group then null else other_profile.username end,
+    case when c.is_group then null else other_profile.avatar_path end,
     latest.body,
     latest.created_at,
-    coalesce(unread.count, 0)
+    coalesce(unread.count, 0),
+    mine.is_pinned,
+    mine.is_archived,
+    mine.is_muted,
+    case when c.is_group then null else other_member.last_read_at end,
+    mine.last_read_at,
+    c.is_group,
+    case when c.is_group then member_count.count else 2 end
   from public.conversations c
   join public.conversation_participants mine
     on mine.conversation_id = c.id and mine.user_id = auth.uid()
-  join public.profiles other_profile
-    on other_profile.id = case
-      when c.user_one = auth.uid() then c.user_two
-      else c.user_one
-    end
+  left join public.conversation_participants other_member
+    on other_member.conversation_id = c.id and other_member.user_id <> auth.uid() and not c.is_group
+  left join public.profiles other_profile on other_profile.id = other_member.user_id
   left join lateral (
     select m.body, m.created_at
     from public.messages m
@@ -567,8 +717,13 @@ as $$
       and m.sender_id <> auth.uid()
       and m.created_at > mine.last_read_at
   ) unread on true
-  where auth.uid() in (c.user_one, c.user_two)
-  order by latest.created_at desc nulls last, c.updated_at desc;
+  left join lateral (
+    select count(*) as count
+    from public.conversation_participants cp
+    where cp.conversation_id = c.id
+  ) member_count on c.is_group
+  where mine.user_id = auth.uid()
+  order by mine.is_pinned desc, latest.created_at desc nulls last, c.updated_at desc;
 $$;
 
 grant usage on schema public to authenticated;
@@ -576,8 +731,8 @@ grant usage on schema realtime to authenticated;
 grant select on public.profiles, public.conversations, public.conversation_participants, public.messages to authenticated;
 revoke all on table public.friend_requests from public, anon, authenticated;
 grant select on public.friend_requests to authenticated;
-grant update (display_name, username, avatar_path) on public.profiles to authenticated;
-grant update (last_read_at) on public.conversation_participants to authenticated;
+grant update (display_name, username, avatar_path, bio) on public.profiles to authenticated;
+grant update (last_read_at, is_pinned, is_archived, is_muted) on public.conversation_participants to authenticated;
 grant insert (conversation_id, sender_id, body, reply_to, attachment_path, attachment_name, attachment_mime, attachment_size)
   on public.messages to authenticated;
 grant update (body, edited_at) on public.messages to authenticated;
@@ -591,6 +746,8 @@ revoke execute on function public.is_conversation_member(uuid) from public, anon
 revoke execute on function public.is_conversation_topic_member() from public, anon;
 revoke execute on function public.search_profiles(text) from public, anon;
 revoke execute on function public.start_direct_conversation(uuid) from public, anon;
+revoke execute on function public.create_group_conversation(text, uuid[]) from public, anon;
+revoke execute on function public.leave_group_conversation(uuid) from public, anon;
 revoke execute on function public.send_friend_request(uuid) from public, anon;
 revoke execute on function public.list_my_friend_requests() from public, anon;
 revoke execute on function public.respond_to_friend_request(uuid, boolean) from public, anon;
@@ -599,6 +756,8 @@ grant execute on function public.is_conversation_member(uuid) to authenticated;
 grant execute on function public.is_conversation_topic_member() to authenticated;
 grant execute on function public.search_profiles(text) to authenticated;
 grant execute on function public.start_direct_conversation(uuid) to authenticated;
+grant execute on function public.create_group_conversation(text, uuid[]) to authenticated;
+grant execute on function public.leave_group_conversation(uuid) to authenticated;
 grant execute on function public.send_friend_request(uuid) to authenticated;
 grant execute on function public.list_my_friend_requests() to authenticated;
 grant execute on function public.respond_to_friend_request(uuid, boolean) to authenticated;

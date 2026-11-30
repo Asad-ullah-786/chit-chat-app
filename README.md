@@ -1,6 +1,6 @@
 # ChitChat
 
-ChitChat is a responsive social messenger with Supabase Auth, a Postgres database, row-level security, and Realtime friend requests, messages, presence, and typing updates. Every member has a unique username; search by `@username` or display name, send a friend request, and start a direct conversation after it is accepted. Chats support replies, message editing/deletion, emoji reactions, and private photo/video/audio/document attachments up to 25 MB. One-to-one voice and video calls use browser WebRTC and require microphone/camera permission.
+ChitChat is a responsive social messenger with Supabase Auth, a Postgres database, row-level security, and Realtime friend requests, messages, presence, and typing updates. Every member has a unique username; search by `@username` or display name, send a friend request, and start a direct conversation after it is accepted. Chats support direct and group conversations, replies, message editing/deletion, emoji reactions, private photo/video/audio/document attachments up to 25 MB, per-chat pin/archive/mute controls, direct-chat read receipts, browser notifications, and scroll-based message history pagination. One-to-one voice and video calls use browser WebRTC and require microphone/camera permission; group calls are not implemented.
 
 ## Supabase setup
 
@@ -10,6 +10,8 @@ ChitChat is a responsive social messenger with Supabase Auth, a Postgres databas
    - [`supabase/migrations/20261130_profile_appearance.sql`](./supabase/migrations/20261130_profile_appearance.sql)
    - [`supabase/migrations/20261130_usernames.sql`](./supabase/migrations/20261130_usernames.sql)
    - [`supabase/migrations/20261130_messenger_features.sql`](./supabase/migrations/20261130_messenger_features.sql)
+   - [`supabase/migrations/20261130_chat_controls_and_history.sql`](./supabase/migrations/20261130_chat_controls_and_history.sql)
+   - [`supabase/migrations/20261130_group_conversations.sql`](./supabase/migrations/20261130_group_conversations.sql)
 3. In **Project Settings → API**, copy the Project URL and the publishable key (or legacy `anon` key). Never use or expose the `service_role` key in this frontend.
 4. In **Authentication → URL Configuration**, set the local site URL to `http://127.0.0.1:5173` and add your deployed site origin plus `/**` to the redirect allow list so email confirmations and password resets return to the app.
 
@@ -29,6 +31,8 @@ npm run dev
 Open the URL Vite prints. Supabase email confirmation may be enabled by default; confirm the signup email before logging in.
 
 Voice/video calling uses a public STUN server for peer discovery. Networks that require TURN relaying may need a separately configured TURN service for reliable calls.
+
+Browser message alerts require notification permission and can be enabled in Profile & settings. This preference is stored per account in the browser; muted conversations suppress those alerts.
 
 ## Deploy to Vercel
 

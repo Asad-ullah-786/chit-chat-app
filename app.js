@@ -13,6 +13,8 @@ let currentUser = null;
 let conversations = [];
 let friendRequests = [];
 let searchResults = [];
+let blockedUsers = [];
+let blockedContacts = [];
 let activeChatId = null;
 let activeMessages = [];
 let conversationChannel = null;
@@ -31,6 +33,7 @@ let callTimeout = null;
 let showingArchived = false;
 let hasOlderMessages = false;
 let loadingOlderMessages = false;
+let managingGroupId = null;
 const earlyCallCandidates = new Map();
 const messagePageSize = 50;
 const messageColumns = "id, conversation_id, sender_id, body, created_at, edited_at, reply_to, attachment_path, attachment_name, attachment_mime, attachment_size, sender:profiles!messages_sender_id_fkey(id, display_name, username, avatar_path)";
@@ -323,11 +326,13 @@ function openProfileSettings(event) {
   notificationsToggle.checked = "Notification" in window
     && Notification.permission === "granted"
     && localStorage.getItem(`chitchat-notifications:${currentUser.id}`) === "enabled";
+  $("#messageSoundToggle").checked = localStorage.getItem(`chitchat-message-sound:${currentUser.id}`) === "enabled";
   $("#profileFeedback").textContent = "";
   $("#profileFeedback").classList.remove("error");
   $("#passwordChangeFeedback").textContent = "";
   $("#passwordChangeFeedback").classList.remove("error");
   setAvatar($("#profileAvatarPreview"), currentUser, "settings-avatar");
+  void renderBlockedUsers();
   $("#settingsModal").hidden = false;
   $("#profileUsernameInput").focus();
 }
@@ -544,8 +549,57 @@ async function loadConversations() {
     otherLastReadAt: row.other_last_read_at,
     myLastReadAt: row.my_last_read_at,
     isGroup: row.is_group,
-  }));
+  })).filter((conversation) => conversation.isGroup || !blockedContacts.includes(conversation.otherUser.id));
   renderChatList();
+}
+
+async function loadBlockedUsers() {
+  const { data, error } = await supabase
+    .from("user_blocks")
+    .select("blocker_id, blocked_id")
+    .or(`blocker_id.eq.${currentUser.id},blocked_id.eq.${currentUser.id}`);
+  if (error) throw error;
+  blockedUsers = (data || [])
+    .filter((row) => row.blocker_id === currentUser.id)
+    .map((row) => row.blocked_id);
+  blockedContacts = (data || []).map((row) => (
+    row.blocker_id === currentUser.id ? row.blocked_id : row.blocker_id
+  ));
+}
+
+async function renderBlockedUsers() {
+  const list = $("#blockedUsersList");
+  if (!list || !currentUser) return;
+  list.replaceChildren();
+  if (!blockedUsers.length) {
+    list.innerHTML = '<p class="settings-hint">You have not blocked anyone.</p>';
+    return;
+  }
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("id, display_name, username")
+    .in("id", blockedUsers);
+  if (error) {
+    setSettingsFeedback("#profileFeedback", error.message || "Couldn't load blocked accounts.", true);
+    return;
+  }
+  (data || []).forEach((profile) => {
+    const row = document.createElement("div");
+    row.className = "blocked-user-row";
+    row.innerHTML = `<span><strong>${escapeHtml(profile.display_name)}</strong><small>@${escapeHtml(profile.username)}</small></span><button class="settings-utility-button" type="button" data-unblock-user="${escapeHtml(profile.id)}">Unblock</button>`;
+    row.querySelector("[data-unblock-user]").addEventListener("click", () => { void unblockUser(profile); });
+    list.appendChild(row);
+  });
+}
+
+async function unblockUser(profile) {
+  const { error } = await supabase.rpc("unblock_user", { target_user_id: profile.id });
+  if (error) {
+    setSettingsFeedback("#profileFeedback", error.message || "Couldn't unblock this account.", true);
+    return;
+  }
+  blockedUsers = blockedUsers.filter((id) => id !== profile.id);
+  await Promise.all([renderBlockedUsers(), loadConversations()]);
 }
 
 async function loadFriendRequests() {
@@ -648,13 +702,17 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
         <button type="button" data-conversation-action="isPinned">${conversation.isPinned ? "Unpin chat" : "Pin chat"}</button>
         <button type="button" data-conversation-action="isArchived">${conversation.isArchived ? "Move to inbox" : "Archive chat"}</button>
         <button type="button" data-conversation-action="isMuted">${conversation.isMuted ? "Unmute chat" : "Mute notifications"}</button>
-        ${conversation.isGroup ? '<button type="button" data-conversation-action="leaveGroup">Leave group</button>' : ""}
+        ${conversation.isGroup ? '<button type="button" data-conversation-action="manageGroup">Manage group</button><button type="button" data-conversation-action="leaveGroup">Leave group</button>' : ""}
       </div>`;
     menu.addEventListener("click", (event) => {
       const actionButton = event.target.closest("button[data-conversation-action]");
       if (!actionButton) return;
       event.preventDefault();
       menu.open = false;
+      if (actionButton.dataset.conversationAction === "manageGroup") {
+        void openGroupManager(conversation);
+        return;
+      }
       void updateConversationPreference(conversation, actionButton.dataset.conversationAction);
     });
     shell.append(button, menu);
@@ -754,7 +812,7 @@ async function searchProfiles(query) {
     console.error("Could not search profiles.", error);
     searchResults = [];
   } else {
-    searchResults = data || [];
+    searchResults = (data || []).filter((profile) => !blockedContacts.includes(profile.id));
   }
   renderChatList(query.toLowerCase());
 }
@@ -850,14 +908,37 @@ function notifyIncomingMessage(message) {
     !message
     || !currentUser
     || message.sender_id === currentUser.id
-    || message.conversation_id === activeChatId
+  ) return;
+  const conversation = conversations.find((item) => item.id === message.conversation_id);
+  if (conversation?.isMuted) return;
+  if (
+    !document.hidden
+    && message.conversation_id !== activeChatId
+    && localStorage.getItem(`chitchat-message-sound:${currentUser.id}`) === "enabled"
+  ) {
+    try {
+      const audio = new AudioContext();
+      const oscillator = audio.createOscillator();
+      const gain = audio.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.value = 740;
+      gain.gain.setValueAtTime(0.06, audio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.13);
+      oscillator.connect(gain).connect(audio.destination);
+      oscillator.start();
+      oscillator.stop(audio.currentTime + 0.13);
+      oscillator.onended = () => { void audio.close(); };
+    } catch (error) {
+      console.warn("Could not play the message notification sound.", error);
+    }
+  }
+  if (
+    message.conversation_id === activeChatId
     || !document.hidden
     || !("Notification" in window)
     || Notification.permission !== "granted"
     || localStorage.getItem(`chitchat-notifications:${currentUser.id}`) !== "enabled"
   ) return;
-  const conversation = conversations.find((item) => item.id === message.conversation_id);
-  if (conversation?.isMuted) return;
   let notification;
   try {
     notification = new Notification(conversation?.otherUser.display_name || "New ChitChat message", {
@@ -881,6 +962,30 @@ function notifyIncomingMessage(message) {
       .then(() => appShell.classList.add("mobile-chat-open"))
       .catch((error) => console.error("Could not open the notified conversation.", error));
   };
+}
+
+function notifyIncomingCall(call, user) {
+  if (
+    !document.hidden
+    || !("Notification" in window)
+    || Notification.permission !== "granted"
+    || localStorage.getItem(`chitchat-notifications:${currentUser.id}`) !== "enabled"
+  ) return;
+  try {
+    const notification = new Notification(`Incoming ${call.kind} call`, {
+      body: `${user.display_name} is calling you.`,
+      icon: "/favicon.svg",
+      tag: `chitchat-call-${call.id}`,
+      requireInteraction: true,
+    });
+    notification.onclick = () => {
+      window.focus();
+      appShell.classList.add("mobile-chat-open");
+      $("#callOverlay").hidden = false;
+    };
+  } catch (error) {
+    console.warn("Could not display the incoming call notification.", error);
+  }
 }
 
 function renderAttachmentMarkup(message) {
@@ -1017,9 +1122,28 @@ function renderMessages({ scrollToBottom = true } = {}) {
     row.style.animationDelay = `${Math.min(index, 6) * 18}ms`;
     messagesNode.appendChild(row);
   });
+  applyMessageSearch();
   $("#conversationIntro").hidden = activeMessages.length > 0;
   $("#loadOlderButton").hidden = !hasOlderMessages;
   if (scrollToBottom) requestAnimationFrame(() => { messageArea.scrollTop = messageArea.scrollHeight; });
+}
+
+function applyMessageSearch() {
+  const query = $("#messageSearchInput").value.trim().toLocaleLowerCase();
+  const rows = [...messagesNode.querySelectorAll(".message-row")];
+  let matches = 0;
+  rows.forEach((row) => {
+    const message = activeMessages.find((item) => item.id === row.dataset.messageId);
+    const content = `${message?.body || ""} ${message?.attachment_name || ""}`.toLocaleLowerCase();
+    const matched = !query || content.includes(query);
+    row.hidden = !matched;
+    if (matched) matches += 1;
+  });
+  $("#messageSearchInput").setAttribute(
+    "aria-description",
+    query ? `${matches} matching messages in the loaded history` : "Search loaded message history",
+  );
+  $("#messageSearchCount").textContent = query ? `${matches} found` : "";
 }
 
 function updateReplyBanner() {
@@ -1068,6 +1192,8 @@ function renderEmptyConversation() {
   $("#emojiButton").disabled = true;
   $("#voiceCallButton").disabled = true;
   $("#videoCallButton").disabled = true;
+  $("#messageSearchButton").disabled = true;
+  $("#conversationOptionsButton").disabled = true;
   renderMessages();
 }
 
@@ -1099,6 +1225,176 @@ function openGroupCreator() {
 function closeGroupCreator() {
   $("#groupModal").hidden = true;
   $("#groupForm").reset();
+}
+
+async function openGroupManager(conversation) {
+  managingGroupId = conversation.id;
+  const feedback = $("#groupManageFeedback");
+  feedback.textContent = "";
+  feedback.classList.remove("error");
+  $("#groupManageTitle").textContent = conversation.otherUser.display_name;
+  $("#groupRenameInput").value = conversation.otherUser.display_name;
+  $("#groupManageModal").hidden = false;
+  try {
+    const { data: members, error } = await supabase.rpc("list_group_members", {
+      target_conversation_id: conversation.id,
+    });
+    if (error) throw error;
+    const currentMember = (members || []).find((member) => member.user_id === currentUser.id);
+    const isAdmin = Boolean(currentMember?.is_admin);
+    const memberList = $("#groupMembersList");
+    memberList.replaceChildren();
+    (members || []).forEach((member) => {
+      const row = document.createElement("div");
+      row.className = "group-member-row";
+      const memberProfile = {
+        id: member.user_id,
+        display_name: member.display_name,
+        avatar_path: member.avatar_path,
+      };
+      row.innerHTML = `${avatarMarkup(memberProfile, "chat-avatar")}<span class="group-friend-copy"><strong>${escapeHtml(member.display_name)}</strong><span>${member.is_admin ? "Admin" : `@${escapeHtml(member.username)}`}</span></span>${isAdmin && member.user_id !== currentUser.id ? `<button type="button" class="settings-utility-button" data-remove-group-member="${escapeHtml(member.user_id)}">Remove</button>` : ""}`;
+      row.querySelector("[data-remove-group-member]")?.addEventListener("click", () => {
+        void removeGroupMember(conversation, member);
+      });
+      memberList.appendChild(row);
+    });
+    $("#groupRenameInput").disabled = !isAdmin;
+    $("#renameGroupButton").hidden = !isAdmin;
+    $("#addGroupMembersForm").hidden = !isAdmin;
+    if (!isAdmin) return;
+    const memberIds = new Set((members || []).map((member) => member.user_id));
+    const friends = conversations
+      .filter((item) => !item.isGroup && !memberIds.has(item.otherUser.id))
+      .map((item) => item.otherUser);
+    const friendList = $("#groupAddFriendsList");
+    friendList.replaceChildren();
+    if (!friends.length) {
+      friendList.innerHTML = '<p class="settings-hint">All your accepted friends are already in this group.</p>';
+      $("#addGroupMembersButton").disabled = true;
+      return;
+    }
+    $("#addGroupMembersButton").disabled = false;
+    friends.forEach((friend) => {
+      const label = document.createElement("label");
+      label.className = "group-friend-option";
+      label.innerHTML = `<input type="checkbox" name="addGroupMember" value="${escapeHtml(friend.id)}" />${avatarMarkup(friend, "chat-avatar")}<span class="group-friend-copy"><strong>${escapeHtml(friend.display_name)}</strong><span>@${escapeHtml(friend.username || "")}</span></span>`;
+      friendList.appendChild(label);
+    });
+  } catch (error) {
+    feedback.textContent = error.message || "Couldn't load group details.";
+    feedback.classList.add("error");
+  }
+}
+
+function closeGroupManager() {
+  $("#groupManageModal").hidden = true;
+  $("#addGroupMembersForm").reset();
+}
+
+async function renameGroup(event) {
+  event.preventDefault();
+  const conversation = conversations.find((item) => item.id === managingGroupId);
+  if (!conversation?.isGroup) return;
+  const name = $("#groupRenameInput").value.trim();
+  const { error } = await supabase.rpc("rename_group", {
+    target_conversation_id: conversation.id,
+    target_name: name,
+  });
+  if (error) {
+    setSettingsFeedback("#groupManageFeedback", error.message || "Couldn't rename this group.", true);
+    return;
+  }
+  await loadConversations();
+  $("#groupManageTitle").textContent = name;
+  if (activeChatId === conversation.id) await openConversation(conversation.id);
+  setSettingsFeedback("#groupManageFeedback", "Group name updated.");
+}
+
+async function addGroupMembers(event) {
+  event.preventDefault();
+  const conversation = conversations.find((item) => item.id === managingGroupId);
+  if (!conversation?.isGroup) return;
+  const memberIds = [...$("#groupAddFriendsList").querySelectorAll('input[name="addGroupMember"]:checked')]
+    .map((input) => input.value);
+  if (!memberIds.length) {
+    setSettingsFeedback("#groupManageFeedback", "Select at least one friend to add.", true);
+    return;
+  }
+  const button = $("#addGroupMembersButton");
+  button.disabled = true;
+  try {
+    const { error } = await supabase.rpc("add_group_members", {
+      target_conversation_id: conversation.id,
+      target_user_ids: memberIds,
+    });
+    if (error) throw error;
+    await loadConversations();
+    await openGroupManager(conversation);
+    setSettingsFeedback("#groupManageFeedback", "Members added to the group.");
+  } catch (error) {
+    setSettingsFeedback("#groupManageFeedback", error.message || "Couldn't add these members.", true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function removeGroupMember(conversation, member) {
+  if (!window.confirm(`Remove ${member.display_name} from this group?`)) return;
+  const { error } = await supabase.rpc("remove_group_member", {
+    target_conversation_id: conversation.id,
+    target_user_id: member.user_id,
+  });
+  if (error) {
+    setSettingsFeedback("#groupManageFeedback", error.message || "Couldn't remove this member.", true);
+    return;
+  }
+  await loadConversations();
+  if (member.user_id === currentUser.id) return;
+  await openGroupManager(conversation);
+  setSettingsFeedback("#groupManageFeedback", `${member.display_name} was removed.`);
+}
+
+async function manageConversationOptions() {
+  const conversation = conversations.find((item) => item.id === activeChatId);
+  if (!conversation) return;
+  if (conversation.isGroup) {
+    await openGroupManager(conversation);
+    return;
+  }
+  const action = window.prompt("Type BLOCK to block this person, or REPORT to report them.");
+  if (!action) return;
+  if (action.trim().toLowerCase() === "block") {
+    if (!window.confirm(`Block ${conversation.otherUser.display_name}? They won't be able to message you.`)) return;
+    const { error } = await supabase.rpc("block_user", { target_user_id: conversation.otherUser.id });
+    if (error) {
+      showChatFeedback(error.message || "Couldn't block this account.");
+      return;
+    }
+    blockedUsers.push(conversation.otherUser.id);
+    blockedContacts.push(conversation.otherUser.id);
+    conversationOpenSequence += 1;
+    if (conversationChannel) await supabase.removeChannel(conversationChannel);
+    conversationChannel = null;
+    activeChatId = null;
+    renderEmptyConversation();
+    await loadConversations();
+    showPeopleFeedback(`${conversation.otherUser.display_name} has been blocked.`);
+    return;
+  }
+  if (action.trim().toLowerCase() !== "report") return;
+  const category = window.prompt("Report category: SPAM, HARASSMENT, INAPPROPRIATE, or OTHER.");
+  if (!category) return;
+  const details = window.prompt("Optional details (up to 500 characters).") || "";
+  const { error } = await supabase.rpc("report_user", {
+    target_user_id: conversation.otherUser.id,
+    report_category: category.trim().toLowerCase(),
+    report_details: details.slice(0, 500),
+  });
+  if (error) {
+    showChatFeedback(error.message || "Couldn't submit this report.");
+    return;
+  }
+  showChatFeedback("Report submitted. Thanks for helping keep ChitChat safe.", false);
 }
 
 async function createGroup(event) {
@@ -1311,6 +1607,7 @@ async function handleCallSignal(payload) {
       offer: payload.description,
     };
     updateCallPanel(incomingCall.kind, `Incoming call from ${otherUser.display_name}`, true);
+    notifyIncomingCall(incomingCall, otherUser);
     return;
   }
 
@@ -1657,6 +1954,10 @@ async function openConversation(conversationId) {
     previousConversation.otherUser.online = false;
   }
   activeChatId = conversationId;
+  $("#messageSearchInput").value = "";
+  $("#messageSearchCount").textContent = "";
+  $("#messageSearchButton").disabled = false;
+  $("#conversationOptionsButton").disabled = false;
   activeMessages = [];
   hasOlderMessages = false;
   loadingOlderMessages = false;
@@ -1975,12 +2276,15 @@ async function startApp(user, accessToken) {
   $("#sendMessageButton").disabled = true;
   $("#chatFeedback").hidden = true;
   $("#chatSearch").value = "";
+  $("#messageSearchInput").value = "";
+  $("#messageSearchInput").hidden = true;
   showingArchived = false;
   searchResults = [];
   $("#peopleFeedback").hidden = true;
 
   try {
     await connectInboxRealtime();
+    await loadBlockedUsers();
     await Promise.all([loadConversations(), loadFriendRequests()]);
     const initialConversation = conversations.find((conversation) => !conversation.isArchived);
     if (initialConversation) await openConversation(initialConversation.id);
@@ -1999,6 +2303,8 @@ async function handleLogout() {
     currentUser = null;
     conversations = [];
     friendRequests = [];
+    blockedUsers = [];
+    blockedContacts = [];
     activeChatId = null;
     renderChatList();
     showAuth("login");
@@ -2129,6 +2435,10 @@ $("#createGroupButton").addEventListener("click", openGroupCreator);
 $("#closeGroupButton").addEventListener("click", closeGroupCreator);
 $("#groupBackdrop").addEventListener("click", closeGroupCreator);
 $("#groupForm").addEventListener("submit", (event) => { void createGroup(event); });
+$("#closeGroupManageButton").addEventListener("click", closeGroupManager);
+$("#groupManageBackdrop").addEventListener("click", closeGroupManager);
+$("#groupRenameForm").addEventListener("submit", (event) => { void renameGroup(event); });
+$("#addGroupMembersForm").addEventListener("submit", (event) => { void addGroupMembers(event); });
 $("#closeSettingsButton").addEventListener("click", closeProfileSettings);
 $("#settingsBackdrop").addEventListener("click", closeProfileSettings);
 $("#profileForm").addEventListener("submit", (event) => { void saveProfile(event); });
@@ -2137,6 +2447,21 @@ $("#avatarInput").addEventListener("change", handleAvatarSelection);
 $("#changePasswordForm").addEventListener("submit", (event) => { void changePassword(event); });
 $("#darkModeToggle").addEventListener("change", (event) => { setDarkMode(event.currentTarget.checked); });
 $("#browserNotificationsToggle").addEventListener("change", (event) => { void updateBrowserNotifications(event); });
+$("#messageSoundToggle").addEventListener("change", (event) => {
+  localStorage.setItem(`chitchat-message-sound:${currentUser.id}`, event.currentTarget.checked ? "enabled" : "disabled");
+});
+$("#messageSearchButton").addEventListener("click", () => {
+  const input = $("#messageSearchInput");
+  input.hidden = !input.hidden;
+  if (input.hidden) {
+    input.value = "";
+    applyMessageSearch();
+  } else {
+    input.focus();
+  }
+});
+$("#messageSearchInput").addEventListener("input", applyMessageSearch);
+$("#conversationOptionsButton").addEventListener("click", () => { void manageConversationOptions(); });
 $("#forgotPasswordButton").addEventListener("click", () => { void handleForgotPassword(); });
 $("#recoveryBackButton").addEventListener("click", () => { showAuth("login"); });
 $("#backButton").addEventListener("click", () => {
@@ -2183,6 +2508,14 @@ document.addEventListener("keydown", (event) => {
     closeProfileSettings();
     return;
   }
+  if (event.key === "Escape" && !$("#groupManageModal").hidden) {
+    closeGroupManager();
+    return;
+  }
+  if (event.key === "Escape" && !$("#groupModal").hidden) {
+    closeGroupCreator();
+    return;
+  }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
     if (!authScreen.hidden) return;
@@ -2216,6 +2549,8 @@ async function initialize() {
         currentUser = null;
         conversations = [];
         friendRequests = [];
+        blockedUsers = [];
+        blockedContacts = [];
         passwordRecoveryMode = false;
         showAuth("login");
       }, 0);

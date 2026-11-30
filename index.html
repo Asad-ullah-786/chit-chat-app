@@ -96,6 +96,11 @@
             </div>
           </div>
           <div class="header-actions">
+            <button class="icon-button" id="messageSearchButton" aria-label="Search messages" title="Search messages">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg>
+            </button>
+            <input id="messageSearchInput" class="message-search-input" type="search" aria-label="Search messages in this conversation" placeholder="Find in chat" hidden />
+            <span class="message-search-count" id="messageSearchCount" aria-live="polite"></span>
             <button class="icon-button" id="voiceCallButton" aria-label="Voice call" title="Voice call">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 16.4v3a2 2 0 0 1-2.2 2A19.8 19.8 0 0 1 10.2 18a19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 1.8 3.2 2 2 0 0 1 3.8 1h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.9a2 2 0 0 1-.5 2.1L7.7 9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.5c.9.3 1.9.6 2.9.7a2 2 0 0 1 1.7 2.1Z"/></svg>
             </button>
@@ -103,7 +108,7 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg>
             </button>
             <span class="action-divider"></span>
-            <button class="icon-button more-button" aria-label="More conversation options" title="More options">
+            <button class="icon-button more-button" id="conversationOptionsButton" aria-label="More conversation options" title="More options">
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
             </button>
           </div>
@@ -320,6 +325,21 @@
             <span class="switch-track" aria-hidden="true"></span>
           </label>
         </div>
+        <div class="settings-section theme-setting">
+          <div>
+            <h3>Message sound</h3>
+            <p class="settings-hint">Play a subtle sound for new messages while the app is open.</p>
+          </div>
+          <label class="theme-switch" for="messageSoundToggle">
+            <span>Sound</span>
+            <input id="messageSoundToggle" type="checkbox" />
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <section class="settings-section">
+          <h3>Blocked accounts</h3>
+          <div id="blockedUsersList" class="blocked-users-list"></div>
+        </section>
       </div>
     </section>
 
@@ -340,6 +360,34 @@
           <div class="group-friends-list" id="groupFriendsList" role="group" aria-label="Friends to add to this group"></div>
           <p class="settings-feedback" id="groupFeedback" role="status" aria-live="polite"></p>
           <button class="settings-submit" id="createGroupSubmit" type="submit">Create group chat</button>
+        </form>
+      </div>
+    </section>
+
+    <section class="settings-overlay" id="groupManageModal" hidden>
+      <button class="settings-backdrop" id="groupManageBackdrop" type="button" aria-label="Close group settings"></button>
+      <div class="settings-dialog group-dialog" role="dialog" aria-modal="true" aria-labelledby="groupManageTitle">
+        <header class="settings-header">
+          <div>
+            <span class="eyebrow">GROUP DETAILS</span>
+            <h2 id="groupManageTitle">Manage group</h2>
+          </div>
+          <button type="button" class="icon-button settings-close" id="closeGroupManageButton" aria-label="Close group settings">×</button>
+        </header>
+        <form id="groupRenameForm" class="settings-section">
+          <label class="settings-label" for="groupRenameInput">Group name</label>
+          <input class="settings-input" id="groupRenameInput" type="text" maxlength="60" required />
+          <p class="settings-feedback" id="groupManageFeedback" role="status" aria-live="polite"></p>
+          <button class="settings-submit" id="renameGroupButton" type="submit">Save group name</button>
+        </form>
+        <section class="settings-section">
+          <h3>Members</h3>
+          <div class="group-friends-list" id="groupMembersList" aria-live="polite"></div>
+        </section>
+        <form id="addGroupMembersForm" class="settings-section">
+          <h3>Add friends</h3>
+          <div class="group-friends-list" id="groupAddFriendsList" role="group" aria-label="Friends to add"></div>
+          <button class="settings-submit secondary-submit" id="addGroupMembersButton" type="submit">Add selected friends</button>
         </form>
       </div>
     </section>

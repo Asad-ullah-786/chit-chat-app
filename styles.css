@@ -137,6 +137,10 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
 .header-actions { gap: 5px; }
 .header-actions .icon-button { width: 37px; height: 37px; }
 .header-actions svg { width: 18px; height: 18px; }
+.message-search-input { width: min(190px, 24vw); min-width: 90px; height: 34px; padding: 0 10px; color: var(--ink); background: var(--canvas); border: 1px solid var(--line); border-radius: 9px; font-size: 11px; outline: none; }
+.message-search-input:focus { border-color: var(--purple); }
+.message-search-count { flex: 0 0 auto; color: var(--muted); font-size: 9px; }
+.message-row[hidden] { display: none; }
 .action-divider { width: 1px; height: 22px; margin: 0 5px; background: #eeedf3; }
 .mobile-back { display: none; }
 .message-area { position: relative; flex: 1; min-height: 0; padding: 25px clamp(20px, 5vw, 72px); overflow-y: auto; overscroll-behavior: contain; background-color: #fff; background-image: radial-gradient(#ecebf4 .65px, transparent .65px); background-size: 19px 19px; }
@@ -300,6 +304,14 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
 .group-dialog { width: min(100%, 560px); }
 .group-members-heading { margin: 20px 0 10px; font: 700 13px "Manrope", sans-serif; }
 .group-friends-list { display: grid; max-height: 270px; gap: 5px; overflow-y: auto; }
+.group-member-row { display: flex; align-items: center; gap: 10px; min-height: 55px; padding: 7px; background: var(--canvas); border-radius: 10px; }
+.group-member-row .chat-avatar { width: 36px; height: 36px; }
+.group-member-row .settings-utility-button { margin-left: auto; }
+.blocked-users-list { display: grid; gap: 8px; }
+.blocked-user-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.blocked-user-row > span { display: grid; gap: 3px; }
+.blocked-user-row strong { color: var(--ink); font-size: 11px; }
+.blocked-user-row small { color: var(--muted); font-size: 9px; }
 .group-friend-option { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid transparent; border-radius: 10px; cursor: pointer; }
 .group-friend-option:hover { background: var(--lavender); }
 .group-friend-option input { width: 17px; height: 17px; accent-color: var(--purple); }

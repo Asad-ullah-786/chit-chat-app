@@ -336,6 +336,7 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
 @media (max-width: 820px) {
   .auth-screen { display: flex; justify-content: center; padding: 24px; }
   .auth-side-note { display: none; }
+  .auth-decoration { display: none; }
 }
 @media (max-width: 760px) {
   .app-shell { position: relative; display: block; height: 100vh; height: 100dvh; min-height: 0; padding: 0; overflow: hidden; }
@@ -391,23 +392,36 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
   .sidebar-top { padding-bottom: 12px; }
   .section-heading { padding-top: 14px; padding-bottom: 10px; }
   .auth-screen { align-items: start; padding-top: 12px; padding-bottom: 12px; }
-  .auth-card { padding: 16px 18px 14px; }
-  .auth-brand { margin-bottom: 14px; }
-  .auth-heading h1 { margin: 7px 0 5px; font-size: 27px; }
-  .auth-heading p { margin-bottom: 10px; font-size: 11px; }
-  .auth-tabs { gap: 3px; padding: 3px; margin-bottom: 12px; }
+  .auth-card { padding: 10px 18px; }
+  .auth-brand { margin-bottom: 10px; }
+  .auth-heading h1 { margin: 4px 0 3px; font-size: 25px; }
+  .auth-heading p { margin-bottom: 7px; font-size: 10px; }
+  .auth-tabs { gap: 3px; padding: 2px; margin-bottom: 8px; }
   .auth-tab { padding: 7px; }
-  .form-field { margin-bottom: 8px; }
-  .form-field label { margin-bottom: 4px; }
-  .form-field input { height: 37px; }
-  .password-toggle { height: 37px; }
+  .form-field { margin-bottom: 6px; }
+  .form-field label { margin-bottom: 3px; }
+  .form-field input { height: 35px; }
+  .password-toggle { height: 35px; }
   .field-hint { font-size: 8px; }
-  .demo-note { padding: 6px 8px; margin-bottom: 8px; font-size: 8px; }
-  .auth-submit { height: 39px; }
-  .auth-legal { margin-top: 10px; }
+  .demo-note { padding: 5px 7px; margin-bottom: 6px; font-size: 8px; line-height: 1.35; }
+  .auth-submit { height: 36px; }
+  .auth-legal { margin-top: 8px; }
 }
 @media (max-width: 760px) and (max-height: 650px) {
   .app-shell { padding: 0; }
+}
+@media (max-width: 380px) and (max-height: 650px) {
+  .auth-card { padding: 9px 14px; }
+  .auth-brand { margin-bottom: 7px; }
+  .auth-heading h1 { font-size: 24px; }
+  .auth-heading p { margin-bottom: 5px; }
+  .auth-tabs { margin-bottom: 6px; }
+  .form-field { margin-bottom: 5px; }
+  .form-field input { height: 33px; }
+  .password-toggle { height: 33px; }
+  .demo-note { padding: 4px 6px; margin-bottom: 4px; }
+  .auth-submit { height: 34px; }
+  .auth-legal { margin-top: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }

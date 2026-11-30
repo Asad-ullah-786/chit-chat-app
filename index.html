@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#f6f7fb" />
     <meta name="description" content="ChitChat — a little closer, one message at a time." />
     <title>ChitChat — conversations that feel closer</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -21,8 +22,9 @@
             </span>
             <span>ChitChat<span class="brand-period">.</span></span>
           </a>
-          <button class="icon-button compose-button" id="composeButton" aria-label="Start a new chat" title="New chat">
+          <button class="icon-button compose-button" id="composeButton" aria-label="Find and add people" title="Add people">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            <span>Add people</span>
           </button>
         </div>
 
@@ -32,6 +34,9 @@
             <span class="eyebrow">YOUR ACCOUNT</span>
             <strong id="accountName">Jamie Parker</strong>
           </div>
+          <button class="icon-button account-menu" id="settingsButton" aria-label="Profile and settings" title="Profile and settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.3"/><path d="M5.2 20a6.8 6.8 0 0 1 13.6 0M19 4v5m-2.5-2.5h5"/></svg>
+          </button>
           <button class="icon-button account-menu" id="logoutButton" aria-label="Log out" title="Log out">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5M15 12H3m9-8h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/></svg>
           </button>
@@ -47,10 +52,11 @@
 
         <label class="search-box" for="chatSearch">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg>
-          <input id="chatSearch" type="search" placeholder="Search people or messages" autocomplete="off" />
+          <input id="chatSearch" type="search" placeholder="Find people or chats" autocomplete="off" />
           <kbd>⌘ K</kbd>
         </label>
 
+        <div class="people-feedback" id="peopleFeedback" role="status" aria-live="polite" hidden></div>
         <div class="chat-list" id="chatList" role="list"></div>
         <div class="sidebar-footer">
           <span class="online-indicator"></span>
@@ -146,22 +152,29 @@
             <input id="nameInput" type="text" placeholder="e.g. Jamie Parker" maxlength="60" autocomplete="name" />
             <span class="field-error" id="nameError"></span>
           </div>
-          <div class="form-field">
+          <div class="form-field" id="emailField">
             <label for="emailInput">Email address</label>
             <input id="emailInput" type="email" placeholder="you@example.com" autocomplete="email" />
             <span class="field-error" id="emailError"></span>
           </div>
           <div class="form-field">
-            <label for="passwordInput">Password <span class="password-note">At least 8 characters</span></label>
+            <label for="passwordInput"><span id="passwordLabelText">Password</span> <span class="password-note">At least 8 characters</span></label>
             <div class="password-input-wrap">
               <input id="passwordInput" type="password" placeholder="Enter your password" autocomplete="current-password" />
               <button type="button" class="password-toggle" id="passwordToggle">Show</button>
             </div>
             <span class="field-error" id="passwordError"></span>
           </div>
+          <div class="form-field" id="confirmPasswordField" hidden>
+            <label for="confirmPasswordInput">Confirm new password</label>
+            <input id="confirmPasswordInput" type="password" placeholder="Enter the new password again" autocomplete="new-password" />
+            <span class="field-error" id="confirmPasswordError"></span>
+          </div>
+          <button class="auth-link" type="button" id="forgotPasswordButton">Forgot password?</button>
           <p class="demo-note">Your account is protected by Supabase Auth. Passwords are never stored in this app.</p>
           <p class="auth-feedback" id="authFeedback" role="alert"></p>
           <button class="auth-submit" id="authSubmit" type="submit">Log in <span aria-hidden="true">→</span></button>
+          <button class="auth-link recovery-back" type="button" id="recoveryBackButton" hidden>Back to log in</button>
         </form>
         <p class="auth-legal">By continuing, you agree to keep the conversation kind. <span>♥</span></p>
       </div>
@@ -169,6 +182,59 @@
         <div class="floating-quote">“The best kind of catch-up is the one that feels like no time has passed.”</div>
         <div class="quote-attribution"><span class="quote-avatar">M</span><span><strong>Morgan Lee</strong><small>probably texting you right now</small></span></div>
         <span class="auth-sparkle sparkle-a">✳</span><span class="auth-sparkle sparkle-b">✦</span>
+      </div>
+    </section>
+
+    <section class="settings-overlay" id="settingsModal" hidden>
+      <button class="settings-backdrop" id="settingsBackdrop" aria-label="Close settings"></button>
+      <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+        <header class="settings-header">
+          <div>
+            <span class="eyebrow">MAKE IT YOURS</span>
+            <h2 id="settingsTitle">Profile & settings</h2>
+          </div>
+          <button type="button" class="icon-button settings-close" id="closeSettingsButton" aria-label="Close settings">×</button>
+        </header>
+
+        <form id="profileForm" class="settings-section">
+          <h3>Your profile</h3>
+          <div class="profile-editor">
+            <div class="avatar settings-avatar" id="profileAvatarPreview">CC</div>
+            <div>
+              <label class="photo-button" for="avatarInput">Choose a photo</label>
+              <input id="avatarInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" />
+              <p class="settings-hint">PNG, JPG, or WebP · up to 5 MB</p>
+            </div>
+          </div>
+          <label class="settings-label" for="profileNameInput">Display name</label>
+          <input class="settings-input" id="profileNameInput" type="text" maxlength="60" autocomplete="name" required />
+          <p class="settings-feedback" id="profileFeedback" role="status" aria-live="polite"></p>
+          <button class="settings-submit" id="saveProfileButton" type="submit">Save profile</button>
+        </form>
+
+        <form id="changePasswordForm" class="settings-section">
+          <h3>Change password</h3>
+          <label class="settings-label" for="currentPasswordInput">Current password</label>
+          <input class="settings-input" id="currentPasswordInput" type="password" autocomplete="current-password" required />
+          <label class="settings-label" for="newPasswordInput">New password</label>
+          <input class="settings-input" id="newPasswordInput" type="password" autocomplete="new-password" minlength="8" required />
+          <label class="settings-label" for="confirmChangePasswordInput">Confirm new password</label>
+          <input class="settings-input" id="confirmChangePasswordInput" type="password" autocomplete="new-password" minlength="8" required />
+          <p class="settings-feedback" id="passwordChangeFeedback" role="status" aria-live="polite"></p>
+          <button class="settings-submit secondary-submit" id="changePasswordButton" type="submit">Update password</button>
+        </form>
+
+        <div class="settings-section theme-setting">
+          <div>
+            <h3>Appearance</h3>
+            <p class="settings-hint">Use a darker look that's easy on the eyes.</p>
+          </div>
+          <label class="theme-switch" for="darkModeToggle">
+            <span>Dark mode</span>
+            <input id="darkModeToggle" type="checkbox" />
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
       </div>
     </section>
 

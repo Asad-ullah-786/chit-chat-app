@@ -11,6 +11,7 @@ const supabase = supabaseUrl && supabaseKey
 
 let currentUser = null;
 let conversations = [];
+let friendRequests = [];
 let searchResults = [];
 let activeChatId = null;
 let activeMessages = [];
@@ -20,6 +21,8 @@ let typingTimeout = null;
 let searchTimeout = null;
 let searchSequence = 0;
 let authMode = "login";
+let passwordRecoveryMode = false;
+let avatarPreviewObjectUrl = null;
 
 const $ = (selector) => document.querySelector(selector);
 const appShell = $(".app-shell");
@@ -27,6 +30,8 @@ const authScreen = $("#authScreen");
 const chatList = $("#chatList");
 const messagesNode = $("#messages");
 const messageArea = $("#messageArea");
+
+document.documentElement.dataset.theme = localStorage.getItem("chitchat-theme") === "dark" ? "dark" : "light";
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -55,17 +60,41 @@ function formatTime(value) {
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
+function getAvatarUrl(avatarPath) {
+  if (!avatarPath || !supabase) return "";
+  return supabase.storage.from("avatars").getPublicUrl(avatarPath).data.publicUrl;
+}
+
+function avatarMarkup(user, className) {
+  const name = user.display_name || user.name || "User";
+  const imageUrl = getAvatarUrl(user.avatar_path);
+  return `<span class="avatar ${className}" style="--avatar-bg:${avatarColor(user.id)}" aria-label="${escapeHtml(name)}">${imageUrl ? `<img src="${escapeHtml(imageUrl)}" alt="" loading="lazy" />` : escapeHtml(getInitials(name))}</span>`;
+}
+
 function setAvatar(element, user, className) {
   element.className = `avatar ${className}`;
   element.style.setProperty("--avatar-bg", avatarColor(user.id));
-  element.textContent = getInitials(user.display_name || user.name || "User");
-  element.setAttribute("aria-label", user.display_name || user.name || "User");
+  const name = user.display_name || user.name || "User";
+  const imageUrl = getAvatarUrl(user.avatar_path);
+  element.replaceChildren();
+  if (imageUrl) {
+    const image = document.createElement("img");
+    image.src = imageUrl;
+    image.alt = "";
+    image.loading = "lazy";
+    element.append(image);
+  } else {
+    element.textContent = getInitials(name);
+  }
+  element.setAttribute("aria-label", name);
 }
 
 function showAuth(mode = "login", feedback = "") {
   authMode = mode;
+  passwordRecoveryMode = mode === "recovery";
   appShell.hidden = true;
   authScreen.hidden = false;
+  $("#settingsModal").hidden = true;
   updateAuthMode();
   $("#authFeedback").textContent = feedback;
 }
@@ -77,23 +106,41 @@ function showSetupError() {
 
 function updateAuthMode() {
   const signup = authMode === "signup";
-  $("#loginTab").classList.toggle("active", !signup);
+  const recovery = authMode === "recovery";
+  $(".auth-tabs").hidden = recovery;
+  $("#loginTab").classList.toggle("active", !signup && !recovery);
   $("#signupTab").classList.toggle("active", signup);
-  $("#loginTab").setAttribute("aria-selected", String(!signup));
+  $("#loginTab").setAttribute("aria-selected", String(!signup && !recovery));
   $("#signupTab").setAttribute("aria-selected", String(signup));
   $("#nameField").hidden = !signup;
-  $("#authTitle").innerHTML = signup ? 'Make room for<br /><span>good chats.</span>' : 'Good to have<br />you <span>back.</span>';
+  $("#emailField").hidden = recovery;
+  $("#confirmPasswordField").hidden = !recovery;
+  $("#forgotPasswordButton").hidden = signup || recovery;
+  $("#recoveryBackButton").hidden = !recovery;
+  $("#passwordLabelText").textContent = recovery ? "New password" : "Password";
+  $("#authTitle").innerHTML = signup
+    ? 'Make room for<br /><span>good chats.</span>'
+    : recovery
+      ? 'Choose a <span>new password.</span>'
+      : 'Good to have<br />you <span>back.</span>';
   $("#authSubtitle").textContent = signup
     ? "Create your little corner for the people who matter."
-    : "Pick up where your favorite conversations left off.";
-  $("#authSubmit").innerHTML = signup ? 'Create account <span aria-hidden="true">→</span>' : 'Log in <span aria-hidden="true">→</span>';
-  $("#passwordInput").setAttribute("autocomplete", signup ? "new-password" : "current-password");
+    : recovery
+      ? "Set a new password to get back into ChitChat."
+      : "Pick up where your favorite conversations left off.";
+  $("#authSubmit").innerHTML = signup
+    ? 'Create account <span aria-hidden="true">→</span>'
+    : recovery
+      ? 'Update password <span aria-hidden="true">→</span>'
+      : 'Log in <span aria-hidden="true">→</span>';
+  $("#passwordInput").setAttribute("autocomplete", signup || recovery ? "new-password" : "current-password");
+  $("#passwordInput").placeholder = recovery ? "Enter a new password" : "Enter your password";
   $("#authFeedback").textContent = "";
   clearAuthErrors();
 }
 
 function clearAuthErrors() {
-  ["nameError", "emailError", "passwordError"].forEach((id) => { $(`#${id}`).textContent = ""; });
+  ["nameError", "emailError", "passwordError", "confirmPasswordError"].forEach((id) => { $(`#${id}`).textContent = ""; });
 }
 
 function validateAuth() {
@@ -108,19 +155,26 @@ function validateAuth() {
     $("#nameError").textContent = "Enter a name between 1 and 60 characters.";
     valid = false;
   }
-  if (!email) {
-    $("#emailError").textContent = "Please enter your email address.";
-    valid = false;
-  } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    $("#emailError").textContent = "Enter a valid email address.";
-    valid = false;
+  if (authMode !== "recovery") {
+    if (!email) {
+      $("#emailError").textContent = "Please enter your email address.";
+      valid = false;
+    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      $("#emailError").textContent = "Enter a valid email address.";
+      valid = false;
+    }
   }
   const passwordLength = Array.from(password).length;
   if (passwordLength < 8 || passwordLength > 128) {
     $("#passwordError").textContent = "Use a password between 8 and 128 characters.";
     valid = false;
   }
-  return { valid, name, email, password };
+  const confirmation = $("#confirmPasswordInput").value;
+  if (authMode === "recovery" && confirmation !== password) {
+    $("#confirmPasswordError").textContent = "The passwords don't match.";
+    valid = false;
+  }
+  return { valid, name, email, password, confirmation };
 }
 
 async function handleAuthSubmit(event) {
@@ -130,7 +184,11 @@ async function handleAuthSubmit(event) {
 
   const button = $("#authSubmit");
   button.disabled = true;
-  button.textContent = authMode === "signup" ? "Creating account..." : "Signing in...";
+  button.textContent = authMode === "signup"
+    ? "Creating account..."
+    : authMode === "recovery"
+      ? "Updating password..."
+      : "Signing in...";
   try {
     if (authMode === "signup") {
       const { data, error } = await supabase.auth.signUp({
@@ -148,6 +206,17 @@ async function handleAuthSubmit(event) {
       return;
     }
 
+    if (authMode === "recovery") {
+      const { data, error } = await supabase.auth.updateUser({ password: form.password });
+      if (error) throw error;
+      passwordRecoveryMode = false;
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError) throw sessionError;
+      await startApp(data.user, sessionData.session?.access_token);
+      showPeopleFeedback("Your password has been updated.");
+      return;
+    }
+
     const { data, error } = await supabase.auth.signInWithPassword({
       email: form.email,
       password: form.password,
@@ -161,8 +230,200 @@ async function handleAuthSubmit(event) {
     button.disabled = false;
     button.innerHTML = authMode === "signup"
       ? 'Create account <span aria-hidden="true">→</span>'
-      : 'Log in <span aria-hidden="true">→</span>';
+      : authMode === "recovery"
+        ? 'Update password <span aria-hidden="true">→</span>'
+        : 'Log in <span aria-hidden="true">→</span>';
   }
+}
+
+async function handleForgotPassword() {
+  if (!supabase) return;
+  const email = $("#emailInput").value.trim().toLowerCase();
+  $("#emailError").textContent = "";
+  $("#authFeedback").textContent = "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    $("#emailError").textContent = "Enter your account email first.";
+    $("#emailInput").focus();
+    return;
+  }
+
+  const button = $("#forgotPasswordButton");
+  button.disabled = true;
+  try {
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      redirectTo: window.location.origin,
+    });
+    if (error) throw error;
+    $("#authFeedback").textContent = "If an account exists for this email, password reset instructions have been sent.";
+  } catch (error) {
+    $("#authFeedback").textContent = error.message || "Couldn't send password reset instructions.";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function openProfileSettings() {
+  if (!currentUser) return;
+  $("#profileNameInput").value = currentUser.display_name;
+  $("#darkModeToggle").checked = document.documentElement.dataset.theme === "dark";
+  $("#profileFeedback").textContent = "";
+  $("#profileFeedback").classList.remove("error");
+  $("#passwordChangeFeedback").textContent = "";
+  $("#passwordChangeFeedback").classList.remove("error");
+  setAvatar($("#profileAvatarPreview"), currentUser, "settings-avatar");
+  $("#settingsModal").hidden = false;
+  $("#profileNameInput").focus();
+}
+
+function closeProfileSettings() {
+  $("#settingsModal").hidden = true;
+  $("#avatarInput").value = "";
+  if (avatarPreviewObjectUrl) {
+    URL.revokeObjectURL(avatarPreviewObjectUrl);
+    avatarPreviewObjectUrl = null;
+  }
+  if (currentUser) setAvatar($("#profileAvatarPreview"), currentUser, "settings-avatar");
+  $("#settingsButton").focus({ preventScroll: true });
+}
+
+function setSettingsFeedback(selector, message, isError = false) {
+  const feedback = $(selector);
+  feedback.textContent = message;
+  feedback.classList.toggle("error", isError);
+}
+
+function handleAvatarSelection(event) {
+  const file = event.currentTarget.files?.[0];
+  if (!file) return;
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 5 * 1024 * 1024) {
+    setSettingsFeedback("#profileFeedback", "Choose a PNG, JPG, or WebP image smaller than 5 MB.", true);
+    event.currentTarget.value = "";
+    return;
+  }
+
+  if (avatarPreviewObjectUrl) URL.revokeObjectURL(avatarPreviewObjectUrl);
+  avatarPreviewObjectUrl = URL.createObjectURL(file);
+  const preview = $("#profileAvatarPreview");
+  preview.replaceChildren();
+  const image = document.createElement("img");
+  image.src = avatarPreviewObjectUrl;
+  image.alt = "";
+  preview.append(image);
+  setSettingsFeedback("#profileFeedback", "Photo selected. Save your profile to upload it.");
+}
+
+async function saveProfile(event) {
+  event.preventDefault();
+  const name = $("#profileNameInput").value.trim();
+  if (!name || Array.from(name).length > 60) {
+    setSettingsFeedback("#profileFeedback", "Enter a name between 1 and 60 characters.", true);
+    return;
+  }
+
+  const button = $("#saveProfileButton");
+  const file = $("#avatarInput").files?.[0];
+  const oldAvatarPath = currentUser.avatar_path;
+  let uploadedAvatarPath = null;
+  let profileSaved = false;
+  button.disabled = true;
+  setSettingsFeedback("#profileFeedback", "");
+  try {
+    const metadata = { display_name: name };
+    if (file) {
+      const extensionByType = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+      };
+      uploadedAvatarPath = `${currentUser.id}/${crypto.randomUUID()}.${extensionByType[file.type]}`;
+      const { error: uploadError } = await supabase.storage
+        .from("avatars")
+        .upload(uploadedAvatarPath, file, { contentType: file.type, cacheControl: "3600", upsert: false });
+      if (uploadError) throw uploadError;
+      metadata.avatar_path = uploadedAvatarPath;
+    }
+
+    const { data, error } = await supabase.auth.updateUser({ data: metadata });
+    if (error) throw error;
+    profileSaved = true;
+    currentUser = {
+      ...currentUser,
+      display_name: data.user.user_metadata?.display_name || name,
+      avatar_path: data.user.user_metadata?.avatar_path || oldAvatarPath,
+    };
+    $("#accountName").textContent = currentUser.display_name;
+    setAvatar($("#accountAvatar"), currentUser, "avatar-user");
+    try {
+      await Promise.all([loadConversations(), loadFriendRequests()]);
+    } catch (refreshError) {
+      console.error("Profile saved, but chat details could not be refreshed.", refreshError);
+    }
+    if (uploadedAvatarPath && oldAvatarPath && oldAvatarPath !== uploadedAvatarPath) {
+      const { error: removeError } = await supabase.storage.from("avatars").remove([oldAvatarPath]);
+      if (removeError) console.warn("Could not remove the previous profile photo.", removeError);
+    }
+    if (avatarPreviewObjectUrl) {
+      URL.revokeObjectURL(avatarPreviewObjectUrl);
+      avatarPreviewObjectUrl = null;
+    }
+    $("#avatarInput").value = "";
+    setSettingsFeedback("#profileFeedback", "Profile updated.");
+  } catch (error) {
+    if (uploadedAvatarPath && !profileSaved) {
+      const { error: cleanupError } = await supabase.storage.from("avatars").remove([uploadedAvatarPath]);
+      if (cleanupError) console.warn("Could not remove the incomplete profile photo upload.", cleanupError);
+    }
+    setSettingsFeedback(
+      "#profileFeedback",
+      profileSaved
+        ? "Profile saved, but some chat details could not be refreshed. Reload the page to see them."
+        : error.message || "Couldn't update your profile.",
+      true,
+    );
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function changePassword(event) {
+  event.preventDefault();
+  const currentPassword = $("#currentPasswordInput").value;
+  const password = $("#newPasswordInput").value;
+  const confirmation = $("#confirmChangePasswordInput").value;
+  const length = Array.from(password).length;
+  if (length < 8 || length > 128) {
+    setSettingsFeedback("#passwordChangeFeedback", "Use a new password between 8 and 128 characters.", true);
+    return;
+  }
+  if (password !== confirmation) {
+    setSettingsFeedback("#passwordChangeFeedback", "The new passwords don't match.", true);
+    return;
+  }
+
+  const button = $("#changePasswordButton");
+  button.disabled = true;
+  setSettingsFeedback("#passwordChangeFeedback", "");
+  try {
+    const { error: verificationError } = await supabase.auth.signInWithPassword({
+      email: currentUser.email,
+      password: currentPassword,
+    });
+    if (verificationError) throw new Error("Your current password is incorrect.");
+    const { error } = await supabase.auth.updateUser({ password });
+    if (error) throw error;
+    $("#changePasswordForm").reset();
+    setSettingsFeedback("#passwordChangeFeedback", "Password updated successfully.");
+  } catch (error) {
+    setSettingsFeedback("#passwordChangeFeedback", error.message || "Couldn't update your password.", true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function setDarkMode(enabled) {
+  const theme = enabled ? "dark" : "light";
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem("chitchat-theme", theme);
 }
 
 function displayError(error, context) {
@@ -179,11 +440,28 @@ async function loadConversations() {
     otherUser: {
       id: row.other_user_id,
       display_name: row.other_name,
+      avatar_path: row.other_avatar_path,
       online: false,
     },
     lastMessage: row.last_message || "",
     lastMessageAt: row.last_message_at,
     unread: Number(row.unread_count || 0),
+  }));
+  renderChatList();
+}
+
+async function loadFriendRequests() {
+  const { data, error } = await supabase.rpc("list_my_friend_requests");
+  if (error) throw error;
+  friendRequests = (data || []).map((row) => ({
+    id: row.request_id,
+    otherUser: {
+      id: row.other_user_id,
+      display_name: row.other_name,
+      avatar_path: row.other_avatar_path,
+    },
+    direction: row.direction,
+    createdAt: row.created_at,
   }));
   renderChatList();
 }
@@ -202,6 +480,39 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
   $("#markReadButton").hidden = unreadTotal === 0;
   chatList.innerHTML = "";
 
+  if (friendRequests.length) {
+    const heading = document.createElement("div");
+    heading.className = "list-section-heading";
+    heading.innerHTML = `<span>Friend requests</span><span class="request-count">${friendRequests.length}</span>`;
+    chatList.appendChild(heading);
+
+    friendRequests.forEach((request) => {
+      const incoming = request.direction === "incoming";
+      const row = document.createElement("div");
+      row.className = "chat-row friend-request-row";
+      row.setAttribute("role", "listitem");
+      row.innerHTML = `
+        ${avatarMarkup(request.otherUser, "chat-avatar")}
+        <span class="chat-copy">
+          <span class="chat-person"><strong>${escapeHtml(request.otherUser.display_name)}</strong></span>
+          <span class="chat-preview-line"><span class="chat-preview">${incoming ? "Wants to connect" : "Waiting for reply"}</span></span>
+        </span>
+        ${incoming ? `<span class="request-actions">
+          <button type="button" class="request-accept">Accept</button>
+          <button type="button" class="request-decline">Decline</button>
+        </span>` : ""}`;
+      if (incoming) {
+        row.querySelector(".request-accept").addEventListener("click", (event) => {
+          void respondToFriendRequest(request, true, event.currentTarget);
+        });
+        row.querySelector(".request-decline").addEventListener("click", (event) => {
+          void respondToFriendRequest(request, false, event.currentTarget);
+        });
+      }
+      chatList.appendChild(row);
+    });
+  }
+
   existing.forEach((conversation) => {
     const button = document.createElement("button");
     const user = conversation.otherUser;
@@ -211,7 +522,7 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
     button.setAttribute("aria-label", `Chat with ${user.display_name}`);
     button.innerHTML = `
       <span class="chat-avatar-wrap">
-        <span class="avatar chat-avatar" style="--avatar-bg:${avatarColor(user.id)}">${escapeHtml(getInitials(user.display_name))}</span>
+        ${avatarMarkup(user, "chat-avatar")}
         ${user.online ? '<span class="online-dot"></span>' : ""}
       </span>
       <span class="chat-copy">
@@ -224,22 +535,36 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
 
   results.forEach((profile) => {
     const button = document.createElement("button");
+    const pendingRequest = friendRequests.find((request) => request.otherUser.id === profile.id);
+    const incoming = pendingRequest?.direction === "incoming";
+    const outgoing = pendingRequest?.direction === "outgoing";
     button.type = "button";
-    button.className = "chat-row";
+    button.className = `chat-row add-person-row${outgoing ? " request-pending" : ""}`;
+    button.disabled = outgoing;
     button.setAttribute("role", "listitem");
-    button.setAttribute("aria-label", `Start a chat with ${profile.display_name}`);
+    button.setAttribute("aria-label", incoming
+      ? `Accept friend request from ${profile.display_name}`
+      : outgoing
+        ? `Friend request sent to ${profile.display_name}`
+        : `Send a friend request to ${profile.display_name}`);
     button.innerHTML = `
-      <span class="chat-avatar-wrap"><span class="avatar chat-avatar" style="--avatar-bg:${avatarColor(profile.id)}">${escapeHtml(getInitials(profile.display_name))}</span></span>
+      <span class="chat-avatar-wrap">${avatarMarkup(profile, "chat-avatar")}</span>
       <span class="chat-copy">
         <span class="chat-person"><strong>${escapeHtml(profile.display_name)}</strong></span>
-        <span class="chat-preview-line"><span class="chat-preview">Start a conversation</span></span>
+        <span class="chat-preview-line"><span class="chat-preview">${incoming ? "Accept friend request" : outgoing ? "Request sent" : "Send friend request"}</span></span>
       </span>`;
-    button.addEventListener("click", () => { void startDirectChat(profile); });
+    if (incoming) {
+      button.addEventListener("click", () => { void respondToFriendRequest(pendingRequest, true, button); });
+    } else if (!outgoing) {
+      button.addEventListener("click", () => { void sendFriendRequest(profile, button); });
+    }
     chatList.appendChild(button);
   });
 
-  if (!existing.length && !results.length) {
-    const message = filter ? "No people or chats found. Try a different name." : "No conversations yet. Search for someone to say hello.";
+  if (!existing.length && !results.length && !friendRequests.length) {
+    const message = filter
+      ? "No people or chats found. Search by a member's name."
+      : "No conversations yet. Choose Add people to find someone.";
     chatList.innerHTML = `<div class="empty-search">${escapeHtml(message)}</div>`;
   }
 }
@@ -262,22 +587,60 @@ async function searchProfiles(query) {
   renderChatList(query.toLowerCase());
 }
 
-async function startDirectChat(profile) {
-  $("#chatFeedback").hidden = true;
+async function sendFriendRequest(profile, button) {
+  $("#peopleFeedback").hidden = true;
+  button.disabled = true;
   try {
-    const { data, error } = await supabase.rpc("start_direct_conversation", {
+    const { data, error } = await supabase.rpc("send_friend_request", {
       target_user_id: profile.id,
     });
     if (error) throw error;
-    $("#chatSearch").value = "";
-    searchResults = [];
-    await loadConversations();
-    await openConversation(data);
-    appShell.classList.add("mobile-chat-open");
+    await loadFriendRequests();
+    if (data === "accepted") {
+      await loadConversations();
+      const conversation = conversations.find((item) => item.otherUser.id === profile.id);
+      if (conversation) {
+        await openConversation(conversation.id);
+        appShell.classList.add("mobile-chat-open");
+      }
+      showPeopleFeedback(`You're connected with ${profile.display_name}. You can start chatting.`);
+    } else {
+      showPeopleFeedback(`Friend request sent to ${profile.display_name}.`);
+    }
   } catch (error) {
-    $("#chatFeedback").textContent = error.message || "Couldn't start this conversation.";
-    $("#chatFeedback").hidden = false;
+    button.disabled = false;
+    showPeopleFeedback(error.message || "Couldn't send the friend request.", true);
   }
+}
+
+async function respondToFriendRequest(request, accept, button) {
+  $("#peopleFeedback").hidden = true;
+  button.disabled = true;
+  try {
+    const { data, error } = await supabase.rpc("respond_to_friend_request", {
+      request_id: request.id,
+      accept_request: accept,
+    });
+    if (error) throw error;
+    await Promise.all([loadFriendRequests(), loadConversations()]);
+    if (accept && data) {
+      await openConversation(data);
+      appShell.classList.add("mobile-chat-open");
+      showPeopleFeedback(`You're connected with ${request.otherUser.display_name}. Start chatting!`);
+    } else {
+      showPeopleFeedback(`Friend request from ${request.otherUser.display_name} declined.`);
+    }
+  } catch (error) {
+    button.disabled = false;
+    showPeopleFeedback(error.message || "Couldn't update the friend request.", true);
+  }
+}
+
+function showPeopleFeedback(message, isError = false) {
+  const feedback = $("#peopleFeedback");
+  feedback.textContent = message;
+  feedback.classList.toggle("error", isError);
+  feedback.hidden = false;
 }
 
 function renderMessages() {
@@ -298,7 +661,7 @@ function renderMessages() {
     const row = document.createElement("div");
     row.className = `message-row${mine ? " mine" : ""}`;
     row.innerHTML = `
-      <span class="avatar message-avatar" style="--avatar-bg:${avatarColor(otherUser?.id || "")}">${escapeHtml(getInitials(otherUser?.display_name || "User"))}</span>
+      ${avatarMarkup(otherUser || { id: "", display_name: "User" }, "message-avatar")}
       <div class="message-content">
         <div class="message-bubble">${escapeHtml(message.body)}</div>
         <div class="message-meta"><time datetime="${escapeHtml(message.created_at)}">${escapeHtml(formatTime(message.created_at))}</time>${mine ? '<span class="message-status" aria-label="Sent">✓✓</span>' : ""}</div>
@@ -317,7 +680,7 @@ function renderEmptyConversation() {
   $("#recipientStatus").textContent = "Find someone to start chatting";
   $("#statusDot").classList.add("offline");
   $("#introName").textContent = "Welcome to ChitChat";
-  $("#introNote").textContent = "Search for a person by name, or choose a conversation.";
+  $("#introNote").textContent = "Add people to your ChitChat friends to start a conversation.";
   $("#introAvatar").className = "avatar intro-avatar";
   $("#introAvatar").textContent = "CC";
   $("#introAvatar").style.setProperty("--avatar-bg", "#7658e8");
@@ -402,6 +765,24 @@ function connectInboxRealtime() {
       if (payload.new.conversation_id === activeChatId && payload.new.sender_id !== currentUser.id) {
         void markConversationRead(activeChatId);
       }
+    })
+    .on("postgres_changes", {
+      event: "*",
+      schema: "public",
+      table: "friend_requests",
+      filter: `recipient_id=eq.${currentUser.id}`,
+    }, () => {
+      void loadFriendRequests().catch((error) => console.error("Could not refresh friend requests.", error));
+      void loadConversations().catch((error) => console.error("Could not refresh conversations.", error));
+    })
+    .on("postgres_changes", {
+      event: "*",
+      schema: "public",
+      table: "friend_requests",
+      filter: `sender_id=eq.${currentUser.id}`,
+    }, () => {
+      void loadFriendRequests().catch((error) => console.error("Could not refresh friend requests.", error));
+      void loadConversations().catch((error) => console.error("Could not refresh conversations.", error));
     })
     .subscribe((status) => {
       if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
@@ -505,6 +886,7 @@ async function startApp(user, accessToken) {
     id: user.id,
     email: user.email,
     display_name: user.user_metadata?.display_name || user.email?.split("@")[0] || "ChitChat member",
+    avatar_path: user.user_metadata?.avatar_path || null,
   };
   authScreen.hidden = true;
   appShell.hidden = false;
@@ -516,10 +898,11 @@ async function startApp(user, accessToken) {
   $("#chatFeedback").hidden = true;
   $("#chatSearch").value = "";
   searchResults = [];
+  $("#peopleFeedback").hidden = true;
 
   try {
     connectInboxRealtime();
-    await loadConversations();
+    await Promise.all([loadConversations(), loadFriendRequests()]);
     if (conversations.length) await openConversation(conversations[0].id);
     else renderEmptyConversation();
   } catch (error) {
@@ -535,7 +918,9 @@ async function handleLogout() {
     await disconnectRealtime();
     currentUser = null;
     conversations = [];
+    friendRequests = [];
     activeChatId = null;
+    renderChatList();
     showAuth("login");
   } catch (error) {
     console.error("Could not log out.", error);
@@ -578,6 +963,15 @@ $("#composeButton").addEventListener("click", () => {
     $("#chatSearch").scrollIntoView({ behavior: "smooth", block: "center" });
   }
 });
+$("#settingsButton").addEventListener("click", openProfileSettings);
+$("#closeSettingsButton").addEventListener("click", closeProfileSettings);
+$("#settingsBackdrop").addEventListener("click", closeProfileSettings);
+$("#profileForm").addEventListener("submit", (event) => { void saveProfile(event); });
+$("#avatarInput").addEventListener("change", handleAvatarSelection);
+$("#changePasswordForm").addEventListener("submit", (event) => { void changePassword(event); });
+$("#darkModeToggle").addEventListener("change", (event) => { setDarkMode(event.currentTarget.checked); });
+$("#forgotPasswordButton").addEventListener("click", () => { void handleForgotPassword(); });
+$("#recoveryBackButton").addEventListener("click", () => { showAuth("login"); });
 $("#backButton").addEventListener("click", () => {
   appShell.classList.remove("mobile-chat-open");
   $("#messageInput").blur();
@@ -597,6 +991,10 @@ $("#passwordToggle").addEventListener("click", () => {
 });
 $("#authForm").addEventListener("submit", (event) => { void handleAuthSubmit(event); });
 document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("#settingsModal").hidden) {
+    closeProfileSettings();
+    return;
+  }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
     if (!authScreen.hidden) return;
@@ -613,9 +1011,13 @@ async function initialize() {
     return;
   }
   supabase.auth.onAuthStateChange((event, session) => {
+    if (event === "PASSWORD_RECOVERY") {
+      showAuth("recovery", "Enter a new password for your account.");
+      return;
+    }
     if (session) {
       void supabase.realtime.setAuth(session.access_token);
-      if (event !== "INITIAL_SESSION") {
+      if (event !== "INITIAL_SESSION" && !passwordRecoveryMode) {
         window.setTimeout(() => { void startApp(session.user, session.access_token); }, 0);
       }
       return;
@@ -625,6 +1027,8 @@ async function initialize() {
         void disconnectRealtime();
         currentUser = null;
         conversations = [];
+        friendRequests = [];
+        passwordRecoveryMode = false;
         showAuth("login");
       }, 0);
     }
@@ -632,7 +1036,8 @@ async function initialize() {
   try {
     const { data, error } = await supabase.auth.getSession();
     if (error) throw error;
-    if (data.session) await startApp(data.session.user, data.session.access_token);
+    if (passwordRecoveryMode) showAuth("recovery", "Enter a new password for your account.");
+    else if (data.session) await startApp(data.session.user, data.session.access_token);
     else showAuth("login");
   } catch (error) {
     showAuth("login", error.message || "Couldn't connect to the account service.");

@@ -1,8 +1,10 @@
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
   display_name text not null check (char_length(display_name) between 1 and 60),
+  avatar_path text,
   created_at timestamptz not null default now()
 );
+alter table public.profiles add column if not exists avatar_path text;
 
 create table if not exists public.conversations (
   id uuid primary key default gen_random_uuid(),
@@ -21,6 +23,17 @@ create table if not exists public.conversation_participants (
   primary key (conversation_id, user_id)
 );
 
+create table if not exists public.friend_requests (
+  id uuid primary key default gen_random_uuid(),
+  sender_id uuid not null references public.profiles (id) on delete cascade,
+  recipient_id uuid not null references public.profiles (id) on delete cascade,
+  status text not null default 'pending' check (status in ('pending', 'accepted', 'declined')),
+  created_at timestamptz not null default now(),
+  responded_at timestamptz,
+  constraint friend_requests_distinct_users check (sender_id <> recipient_id),
+  constraint friend_requests_unique_direction unique (sender_id, recipient_id)
+);
+
 create table if not exists public.messages (
   id uuid primary key default gen_random_uuid(),
   conversation_id uuid not null references public.conversations (id) on delete cascade,
@@ -33,10 +46,17 @@ create index if not exists messages_conversation_created
   on public.messages (conversation_id, created_at desc);
 create index if not exists conversation_participants_user
   on public.conversation_participants (user_id, conversation_id);
+create unique index if not exists friend_requests_pending_pair_unique
+  on public.friend_requests (least(sender_id, recipient_id), greatest(sender_id, recipient_id))
+  where status = 'pending';
+create index if not exists friend_requests_recipient_pending
+  on public.friend_requests (recipient_id, created_at desc)
+  where status = 'pending';
 
 alter table public.profiles enable row level security;
 alter table public.conversations enable row level security;
 alter table public.conversation_participants enable row level security;
+alter table public.friend_requests enable row level security;
 alter table public.messages enable row level security;
 
 create or replace function public.create_profile_for_new_user()
@@ -46,15 +66,42 @@ security definer
 set search_path = public, pg_temp
 as $$
 begin
-  insert into public.profiles (id, display_name)
+  insert into public.profiles (id, display_name, avatar_path)
   values (
     new.id,
     coalesce(
       nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
       split_part(coalesce(new.email, 'member'), '@', 1)
-    )
+    ),
+    case
+      when new.raw_user_meta_data ->> 'avatar_path' like new.id::text || '/%'
+        then new.raw_user_meta_data ->> 'avatar_path'
+      else null
+    end
   )
   on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+create or replace function public.sync_profile_from_auth_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  update public.profiles
+  set display_name = coalesce(
+        nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
+        split_part(coalesce(new.email, 'member'), '@', 1)
+      ),
+      avatar_path = case
+        when new.raw_user_meta_data ->> 'avatar_path' like new.id::text || '/%'
+          then new.raw_user_meta_data ->> 'avatar_path'
+        else null
+      end
+  where id = new.id;
   return new;
 end;
 $$;
@@ -63,6 +110,13 @@ drop trigger if exists create_profile_after_signup on auth.users;
 create trigger create_profile_after_signup
   after insert on auth.users
   for each row execute procedure public.create_profile_for_new_user();
+
+drop trigger if exists sync_profile_after_auth_update on auth.users;
+create trigger sync_profile_after_auth_update
+  after update of raw_user_meta_data on auth.users
+  for each row
+  when (new.raw_user_meta_data is distinct from old.raw_user_meta_data)
+  execute procedure public.sync_profile_from_auth_user();
 
 insert into public.profiles (id, display_name)
 select
@@ -105,8 +159,9 @@ as $$
   end;
 $$;
 
-create or replace function public.search_profiles(search_term text)
-returns table (id uuid, display_name text)
+drop function if exists public.search_profiles(text);
+create function public.search_profiles(search_term text)
+returns table (id uuid, display_name text, avatar_path text)
 language plpgsql
 stable
 security definer
@@ -121,7 +176,7 @@ begin
   end if;
 
   return query
-    select p.id, p.display_name
+    select p.id, p.display_name, p.avatar_path
     from public.profiles p
     where p.id <> auth.uid()
       and p.display_name ilike '%' || trim(search_term) || '%'
@@ -150,6 +205,20 @@ begin
   if not exists (select 1 from public.profiles p where p.id = target_user_id) then
     raise exception 'That ChitChat member could not be found';
   end if;
+  if not exists (
+    select 1
+    from public.friend_requests r
+    where r.status = 'accepted'
+      and ((r.sender_id = auth.uid() and r.recipient_id = target_user_id)
+        or (r.sender_id = target_user_id and r.recipient_id = auth.uid()))
+  ) and not exists (
+    select 1
+    from public.conversations c
+    where c.user_one = least(auth.uid(), target_user_id)
+      and c.user_two = greatest(auth.uid(), target_user_id)
+  ) then
+    raise exception 'Accept a friend request before starting this conversation';
+  end if;
 
   first_user := least(auth.uid(), target_user_id);
   second_user := greatest(auth.uid(), target_user_id);
@@ -167,11 +236,165 @@ begin
 end;
 $$;
 
-create or replace function public.list_my_conversations()
+create or replace function public.send_friend_request(target_user_id uuid)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  requesting_user uuid := auth.uid();
+  existing_request_id uuid;
+  existing_status text;
+begin
+  if requesting_user is null then
+    raise exception 'Authentication required';
+  end if;
+  if target_user_id is null or target_user_id = requesting_user then
+    raise exception 'Choose another ChitChat member';
+  end if;
+  if not exists (select 1 from public.profiles p where p.id = target_user_id) then
+    raise exception 'That ChitChat member could not be found';
+  end if;
+  perform pg_advisory_xact_lock(
+    hashtext(least(requesting_user, target_user_id)::text),
+    hashtext(greatest(requesting_user, target_user_id)::text)
+  );
+  if exists (
+    select 1
+    from public.conversations c
+    where c.user_one = least(requesting_user, target_user_id)
+      and c.user_two = greatest(requesting_user, target_user_id)
+  ) or exists (
+    select 1
+    from public.friend_requests r
+    where r.status = 'accepted'
+      and ((r.sender_id = requesting_user and r.recipient_id = target_user_id)
+        or (r.sender_id = target_user_id and r.recipient_id = requesting_user))
+  ) then
+    return 'accepted';
+  end if;
+
+  select r.id
+  into existing_request_id
+  from public.friend_requests r
+  where r.sender_id = target_user_id
+    and r.recipient_id = requesting_user
+    and r.status = 'pending'
+  for update;
+  if found then
+    update public.friend_requests
+    set status = 'accepted', responded_at = now()
+    where id = existing_request_id;
+    perform public.start_direct_conversation(target_user_id);
+    return 'accepted';
+  end if;
+
+  select r.id, r.status
+  into existing_request_id, existing_status
+  from public.friend_requests r
+  where r.sender_id = requesting_user
+    and r.recipient_id = target_user_id
+  for update;
+  if found then
+    if existing_status = 'accepted' then
+      return 'accepted';
+    end if;
+    if existing_status = 'pending' then
+      return 'pending';
+    end if;
+    update public.friend_requests
+    set status = 'pending', created_at = now(), responded_at = null
+    where id = existing_request_id;
+    return 'pending';
+  end if;
+
+  insert into public.friend_requests (sender_id, recipient_id)
+  values (requesting_user, target_user_id);
+  return 'pending';
+end;
+$$;
+
+drop function if exists public.list_my_friend_requests();
+create function public.list_my_friend_requests()
+returns table (
+  request_id uuid,
+  other_user_id uuid,
+  other_name text,
+  other_avatar_path text,
+  direction text,
+  created_at timestamptz
+)
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select
+    r.id,
+    other_profile.id,
+    other_profile.display_name,
+    other_profile.avatar_path,
+    case when r.recipient_id = auth.uid() then 'incoming' else 'outgoing' end,
+    r.created_at
+  from public.friend_requests r
+  join public.profiles other_profile
+    on other_profile.id = case
+      when r.sender_id = auth.uid() then r.recipient_id
+      else r.sender_id
+    end
+  where r.status = 'pending'
+    and auth.uid() in (r.sender_id, r.recipient_id)
+  order by r.created_at desc;
+$$;
+
+create or replace function public.respond_to_friend_request(request_id uuid, accept_request boolean)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  request_row public.friend_requests%rowtype;
+begin
+  if auth.uid() is null then
+    raise exception 'Authentication required';
+  end if;
+  if accept_request is null then
+    raise exception 'Choose whether to accept the friend request';
+  end if;
+
+  select r.*
+  into request_row
+  from public.friend_requests r
+  where r.id = request_id
+  for update;
+  if not found or request_row.recipient_id <> auth.uid() then
+    raise exception 'That friend request could not be found';
+  end if;
+  if request_row.status <> 'pending' then
+    raise exception 'That friend request has already been handled';
+  end if;
+
+  update public.friend_requests
+  set status = case when accept_request then 'accepted' else 'declined' end,
+      responded_at = now()
+  where id = request_id;
+
+  if accept_request then
+    return public.start_direct_conversation(request_row.sender_id);
+  end if;
+  return null;
+end;
+$$;
+
+drop function if exists public.list_my_conversations();
+create function public.list_my_conversations()
 returns table (
   conversation_id uuid,
   other_user_id uuid,
   other_name text,
+  other_avatar_path text,
   last_message text,
   last_message_at timestamptz,
   unread_count bigint
@@ -185,6 +408,7 @@ as $$
     c.id,
     other_profile.id,
     other_profile.display_name,
+    other_profile.avatar_path,
     latest.body,
     latest.created_at,
     coalesce(unread.count, 0)
@@ -217,19 +441,28 @@ $$;
 grant usage on schema public to authenticated;
 grant usage on schema realtime to authenticated;
 grant select on public.profiles, public.conversations, public.conversation_participants, public.messages to authenticated;
+revoke all on table public.friend_requests from public, anon, authenticated;
+grant select on public.friend_requests to authenticated;
 grant update (display_name) on public.profiles to authenticated;
 grant update (last_read_at) on public.conversation_participants to authenticated;
 grant insert (conversation_id, sender_id, body) on public.messages to authenticated;
 revoke execute on function public.create_profile_for_new_user() from public, anon, authenticated;
+revoke execute on function public.sync_profile_from_auth_user() from public, anon, authenticated;
 revoke execute on function public.is_conversation_member(uuid) from public, anon;
 revoke execute on function public.is_conversation_topic_member() from public, anon;
 revoke execute on function public.search_profiles(text) from public, anon;
 revoke execute on function public.start_direct_conversation(uuid) from public, anon;
+revoke execute on function public.send_friend_request(uuid) from public, anon;
+revoke execute on function public.list_my_friend_requests() from public, anon;
+revoke execute on function public.respond_to_friend_request(uuid, boolean) from public, anon;
 revoke execute on function public.list_my_conversations() from public, anon;
 grant execute on function public.is_conversation_member(uuid) to authenticated;
 grant execute on function public.is_conversation_topic_member() to authenticated;
 grant execute on function public.search_profiles(text) to authenticated;
 grant execute on function public.start_direct_conversation(uuid) to authenticated;
+grant execute on function public.send_friend_request(uuid) to authenticated;
+grant execute on function public.list_my_friend_requests() to authenticated;
+grant execute on function public.respond_to_friend_request(uuid, boolean) to authenticated;
 grant execute on function public.list_my_conversations() to authenticated;
 revoke all on table realtime.messages from public, anon;
 grant select, insert on table realtime.messages to authenticated;
@@ -258,6 +491,11 @@ create policy "Users can update their own read marker"
   on public.conversation_participants for update to authenticated
   using (user_id = auth.uid() and public.is_conversation_member(conversation_id))
   with check (user_id = auth.uid() and public.is_conversation_member(conversation_id));
+
+drop policy if exists "Users can view their own friend requests" on public.friend_requests;
+create policy "Users can view their own friend requests"
+  on public.friend_requests for select to authenticated
+  using (sender_id = auth.uid() or recipient_id = auth.uid());
 
 drop policy if exists "Conversation members can view messages" on public.messages;
 create policy "Conversation members can view messages"
@@ -290,5 +528,37 @@ begin
   ) then
     alter publication supabase_realtime add table public.messages;
   end if;
+  if not exists (
+    select 1
+    from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'friend_requests'
+  ) then
+    alter publication supabase_realtime add table public.friend_requests;
+  end if;
 end
 $$;
+
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'avatars',
+  'avatars',
+  true,
+  5242880,
+  array['image/png', 'image/jpeg', 'image/webp']::text[]
+)
+on conflict (id) do update
+set public = excluded.public,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Members can upload their own profile photos" on storage.objects;
+create policy "Members can upload their own profile photos"
+  on storage.objects for insert to authenticated
+  with check (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text);
+
+drop policy if exists "Members can delete their own profile photos" on storage.objects;
+create policy "Members can delete their own profile photos"
+  on storage.objects for delete to authenticated
+  using (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text);

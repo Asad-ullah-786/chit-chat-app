@@ -1,6 +1,6 @@
 # ChitChat
 
-ChitChat is a responsive social messenger with Supabase Auth, a Postgres database, row-level security, and Realtime friend requests, messages, and typing updates. Every member has a unique username; search by `@username` or display name, send a friend request, and start a direct conversation after it is accepted. Users can also recover/change passwords, edit their name, username, and avatar, and choose a saved light/dark theme.
+ChitChat is a responsive social messenger with Supabase Auth, a Postgres database, row-level security, and Realtime friend requests, messages, and typing updates. Every member has a unique username; search by `@username` or display name, send a friend request, and start a direct conversation after it is accepted. Profiles include a shareable username, short bio, and avatar. Users can also recover/change passwords, edit their profile, and choose a saved light/dark theme.
 
 ## Supabase setup
 

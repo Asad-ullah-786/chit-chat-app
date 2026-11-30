@@ -23,6 +23,7 @@ let searchSequence = 0;
 let authMode = "login";
 let passwordRecoveryMode = false;
 let avatarPreviewObjectUrl = null;
+let settingsReturnFocus = null;
 const usernamePattern = /^[a-z0-9][a-z0-9_]{2,39}$/;
 
 const $ = (selector) => document.querySelector(selector);
@@ -95,7 +96,10 @@ function setAvatar(element, user, className) {
   } else {
     element.textContent = getInitials(name);
   }
-  element.setAttribute("aria-label", name);
+  element.setAttribute(
+    "aria-label",
+    className.includes("profile-avatar-button") ? `Open profile and settings for ${name}` : name,
+  );
 }
 
 function showAuth(mode = "login", feedback = "") {
@@ -279,10 +283,13 @@ async function handleForgotPassword() {
   }
 }
 
-function openProfileSettings() {
+function openProfileSettings(event) {
   if (!currentUser) return;
+  settingsReturnFocus = event?.currentTarget || $("#settingsButton");
   $("#profileNameInput").value = currentUser.display_name;
+  $("#profileEmailInput").value = currentUser.email || "";
   $("#profileUsernameInput").value = currentUser.username;
+  $("#profileBioInput").value = currentUser.bio || "";
   $("#darkModeToggle").checked = document.documentElement.dataset.theme === "dark";
   $("#profileFeedback").textContent = "";
   $("#profileFeedback").classList.remove("error");
@@ -301,7 +308,19 @@ function closeProfileSettings() {
     avatarPreviewObjectUrl = null;
   }
   if (currentUser) setAvatar($("#profileAvatarPreview"), currentUser, "settings-avatar");
-  $("#settingsButton").focus({ preventScroll: true });
+  const returnFocus = settingsReturnFocus || $("#settingsButton");
+  settingsReturnFocus = null;
+  returnFocus.focus({ preventScroll: true });
+}
+
+async function copyUsername() {
+  if (!currentUser) return;
+  try {
+    await navigator.clipboard.writeText(`@${currentUser.username}`);
+    setSettingsFeedback("#profileFeedback", "Username copied. Share it so others can find you.");
+  } catch (error) {
+    setSettingsFeedback("#profileFeedback", error.message || "Couldn't copy your username.", true);
+  }
 }
 
 function setSettingsFeedback(selector, message, isError = false) {
@@ -334,12 +353,17 @@ async function saveProfile(event) {
   event.preventDefault();
   const name = $("#profileNameInput").value.trim();
   const username = normalizeUsername($("#profileUsernameInput").value);
+  const bio = $("#profileBioInput").value.trim();
   if (!name || Array.from(name).length > 60) {
     setSettingsFeedback("#profileFeedback", "Enter a name between 1 and 60 characters.", true);
     return;
   }
   if (!usernamePattern.test(username)) {
     setSettingsFeedback("#profileFeedback", "Use 3–40 letters, numbers, or underscores. Start with a letter or number.", true);
+    return;
+  }
+  if (Array.from(bio).length > 160) {
+    setSettingsFeedback("#profileFeedback", "Your bio must be 160 characters or fewer.", true);
     return;
   }
 
@@ -380,9 +404,17 @@ async function saveProfile(event) {
       username: data.username,
       avatar_path: data.avatar_path || null,
     };
+    const { data: authData, error: metadataError } = await supabase.auth.updateUser({
+      data: {
+        display_name: name,
+        avatar_path: data.avatar_path || null,
+        bio,
+      },
+    });
+    if (!metadataError) currentUser.bio = authData.user.user_metadata?.bio || "";
     $("#accountName").textContent = currentUser.display_name;
     $("#accountUsername").textContent = `@${currentUser.username}`;
-    setAvatar($("#accountAvatar"), currentUser, "avatar-user");
+    setAvatar($("#accountAvatar"), currentUser, "avatar-user profile-avatar-button");
     try {
       await Promise.all([loadConversations(), loadFriendRequests()]);
     } catch (refreshError) {
@@ -397,7 +429,13 @@ async function saveProfile(event) {
       avatarPreviewObjectUrl = null;
     }
     $("#avatarInput").value = "";
-    setSettingsFeedback("#profileFeedback", "Profile updated.");
+    setSettingsFeedback(
+      "#profileFeedback",
+      metadataError
+        ? `Profile saved, but the bio couldn't be saved: ${metadataError.message}`
+        : "Profile updated.",
+      Boolean(metadataError),
+    );
   } catch (error) {
     if (uploadedAvatarPath && !profileSaved) {
       const { error: cleanupError } = await supabase.storage.from("avatars").remove([uploadedAvatarPath]);
@@ -927,6 +965,7 @@ async function startApp(user, accessToken) {
     email: user.email,
     username: profile.username,
     display_name: profile.display_name,
+    bio: user.user_metadata?.bio || "",
     avatar_path: profile.avatar_path,
   };
   authScreen.hidden = true;
@@ -934,7 +973,7 @@ async function startApp(user, accessToken) {
   if (accessToken) await supabase.realtime.setAuth(accessToken);
   $("#accountName").textContent = currentUser.display_name;
   $("#accountUsername").textContent = `@${currentUser.username}`;
-  setAvatar($("#accountAvatar"), currentUser, "avatar-user");
+  setAvatar($("#accountAvatar"), currentUser, "avatar-user profile-avatar-button");
   $("#messageInput").disabled = true;
   $("#sendMessageButton").disabled = true;
   $("#chatFeedback").hidden = true;
@@ -1006,9 +1045,11 @@ $("#composeButton").addEventListener("click", () => {
   }
 });
 $("#settingsButton").addEventListener("click", openProfileSettings);
+$("#accountAvatar").addEventListener("click", openProfileSettings);
 $("#closeSettingsButton").addEventListener("click", closeProfileSettings);
 $("#settingsBackdrop").addEventListener("click", closeProfileSettings);
 $("#profileForm").addEventListener("submit", (event) => { void saveProfile(event); });
+$("#copyUsernameButton").addEventListener("click", () => { void copyUsername(); });
 $("#avatarInput").addEventListener("change", handleAvatarSelection);
 $("#changePasswordForm").addEventListener("submit", (event) => { void changePassword(event); });
 $("#darkModeToggle").addEventListener("change", (event) => { setDarkMode(event.currentTarget.checked); });

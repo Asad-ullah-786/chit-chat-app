@@ -29,14 +29,14 @@
         </div>
 
         <div class="account-card">
-          <div class="avatar avatar-user" id="accountAvatar">J</div>
+          <button type="button" class="avatar avatar-user profile-avatar-button" id="accountAvatar" aria-label="Open profile and settings" title="Profile settings">J</button>
           <div class="account-copy">
             <span class="eyebrow">YOUR ACCOUNT</span>
             <strong id="accountName">Jamie Parker</strong>
             <span class="account-username" id="accountUsername">@username</span>
           </div>
           <button class="icon-button account-menu" id="settingsButton" aria-label="Profile and settings" title="Profile and settings">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.3"/><path d="M5.2 20a6.8 6.8 0 0 1 13.6 0M19 4v5m-2.5-2.5h5"/></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1a1.7 1.7 0 0 1-2.4 2.4l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a1.7 1.7 0 0 1-3.4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a1.7 1.7 0 0 1-2.4-2.4l.1-.1a1.7 1.7 0 0 0-1.2-2.9H4a1.7 1.7 0 0 1 0-3.4h.2a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a1.7 1.7 0 0 1 2.4-2.4l.1.1a1.7 1.7 0 0 0 2.9-1.2V2a1.7 1.7 0 0 1 3.4 0v.2a1.7 1.7 0 0 0 2.9 1.2l.1-.1a1.7 1.7 0 0 1 2.4 2.4l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.2a1.7 1.7 0 0 1 0 3.4h-.2a1.7 1.7 0 0 0-1.2 2.9Z"/></svg>
           </button>
           <button class="icon-button account-menu" id="logoutButton" aria-label="Log out" title="Log out">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5M15 12H3m9-8h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/></svg>
@@ -215,9 +215,15 @@
           </div>
           <label class="settings-label" for="profileNameInput">Display name</label>
           <input class="settings-input" id="profileNameInput" type="text" maxlength="60" autocomplete="name" required />
+          <label class="settings-label" for="profileEmailInput">Account email</label>
+          <input class="settings-input" id="profileEmailInput" type="email" readonly />
           <label class="settings-label" for="profileUsernameInput">Username</label>
           <input class="settings-input" id="profileUsernameInput" type="text" minlength="3" maxlength="40" autocomplete="username" autocapitalize="none" spellcheck="false" required />
           <p class="settings-hint">3–40 letters, numbers, or underscores. Others can find you by this username.</p>
+          <button class="settings-utility-button" id="copyUsernameButton" type="button">Copy @username</button>
+          <label class="settings-label" for="profileBioInput">About you</label>
+          <textarea class="settings-input settings-textarea" id="profileBioInput" maxlength="160" rows="3" placeholder="A little about you..." aria-describedby="profileBioHint"></textarea>
+          <p class="settings-hint" id="profileBioHint">Share a short bio. Up to 160 characters.</p>
           <p class="settings-feedback" id="profileFeedback" role="status" aria-live="polite"></p>
           <button class="settings-submit" id="saveProfileButton" type="submit">Save profile</button>
         </form>

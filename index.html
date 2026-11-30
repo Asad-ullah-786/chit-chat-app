@@ -79,10 +79,10 @@
             </div>
           </div>
           <div class="header-actions">
-            <button class="icon-button" aria-label="Voice call" title="Voice call">
+            <button class="icon-button" id="voiceCallButton" aria-label="Voice call" title="Voice call">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 16.4v3a2 2 0 0 1-2.2 2A19.8 19.8 0 0 1 10.2 18a19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 1.8 3.2 2 2 0 0 1 3.8 1h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.9a2 2 0 0 1-.5 2.1L7.7 9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.5c.9.3 1.9.6 2.9.7a2 2 0 0 1 1.7 2.1Z"/></svg>
             </button>
-            <button class="icon-button" aria-label="Video call" title="Video call">
+            <button class="icon-button" id="videoCallButton" aria-label="Video call" title="Video call">
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg>
             </button>
             <span class="action-divider"></span>
@@ -112,21 +112,61 @@
 
         <form class="composer-wrap" id="messageForm">
           <div class="chat-feedback" id="chatFeedback" role="alert" hidden></div>
+          <div class="reply-banner" id="replyBanner" hidden>
+            <span id="replyLabel"></span>
+            <button type="button" class="icon-button reply-cancel" id="cancelReplyButton" aria-label="Cancel reply">×</button>
+          </div>
+          <div class="attachment-preview" id="attachmentPreview" hidden>
+            <span id="attachmentPreviewName"></span>
+            <button type="button" class="icon-button reply-cancel" id="removeAttachmentButton" aria-label="Remove attachment">×</button>
+          </div>
           <div class="composer">
-            <button type="button" class="icon-button attach-button" aria-label="Add an attachment" title="Attachments are coming soon">
+            <button type="button" class="icon-button attach-button" id="attachmentButton" aria-label="Add an attachment" title="Add a photo or file">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20.5 11.5-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l9.2-9.2a3.7 3.7 0 0 1 5.2 5.2l-9.2 9.2a1.8 1.8 0 0 1-2.6-2.6l8.4-8.4"/></svg>
             </button>
+            <input id="attachmentInput" class="sr-only" type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,audio/mpeg,audio/mp4,audio/ogg,audio/wav,audio/webm,application/pdf,text/plain,.doc,.docx,.xls,.xlsx,.ppt,.pptx" />
             <label class="sr-only" for="messageInput">Write a message</label>
             <input id="messageInput" type="text" placeholder="Write a message..." maxlength="2000" autocomplete="off" />
-            <button type="button" class="icon-button emoji-button" aria-label="Add a smile" title="Add a smile">☺</button>
+            <button type="button" class="icon-button emoji-button" id="emojiButton" aria-label="Add a smile" title="Add a smile" aria-expanded="false">☺</button>
             <button class="send-button" id="sendMessageButton" type="submit" aria-label="Send message" title="Send message">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13"/></svg>
             </button>
           </div>
+          <div class="emoji-picker" id="emojiPicker" role="group" aria-label="Choose an emoji" hidden></div>
           <p class="composer-hint">Press <kbd>Enter</kbd> to send <span>·</span> Keep it kind, keep it real.</p>
         </form>
       </section>
     </main>
+
+    <section class="call-overlay" id="callOverlay" role="dialog" aria-modal="true" aria-labelledby="callTitle" hidden>
+      <div class="call-panel">
+        <header class="call-header">
+          <div>
+            <span class="eyebrow">CHITCHAT CALL</span>
+            <h2 id="callTitle">Voice call</h2>
+          </div>
+          <span id="callStatus" class="call-status">Connecting…</span>
+        </header>
+        <div class="call-stage">
+          <div class="call-placeholder" id="callPlaceholder">
+            <div class="avatar call-avatar" id="callAvatar"></div>
+            <strong id="callParticipantName"></strong>
+          </div>
+          <video id="remoteCallVideo" class="remote-call-video" autoplay playsinline hidden></video>
+          <video id="localCallVideo" class="local-call-video" autoplay playsinline muted hidden></video>
+          <audio id="remoteCallAudio" autoplay></audio>
+        </div>
+        <div class="call-actions" id="incomingCallActions" hidden>
+          <button type="button" class="call-button accept-call" id="acceptCallButton">Accept</button>
+          <button type="button" class="call-button decline-call" id="declineCallButton">Decline</button>
+        </div>
+        <div class="call-actions" id="activeCallActions" hidden>
+          <button type="button" class="call-button" id="muteCallButton">Mute</button>
+          <button type="button" class="call-button" id="toggleVideoButton" hidden>Turn camera off</button>
+          <button type="button" class="call-button decline-call" id="endCallButton">End call</button>
+        </div>
+      </div>
+    </section>
 
     <section class="auth-screen" id="authScreen" aria-label="Sign in to ChitChat">
       <div class="auth-decoration decoration-one"></div>

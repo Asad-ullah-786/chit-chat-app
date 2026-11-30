@@ -1,6 +1,6 @@
 # ChitChat
 
-ChitChat is a responsive social messenger with Supabase Auth, a Postgres database, row-level security, and Realtime friend requests, messages, and typing updates. Every member has a unique username; search by `@username` or display name, send a friend request, and start a direct conversation after it is accepted. Profiles include a shareable username, short bio, and avatar. Users can also recover/change passwords, edit their profile, and choose a saved light/dark theme.
+ChitChat is a responsive social messenger with Supabase Auth, a Postgres database, row-level security, and Realtime friend requests, messages, presence, and typing updates. Every member has a unique username; search by `@username` or display name, send a friend request, and start a direct conversation after it is accepted. Chats support replies, message editing/deletion, emoji reactions, and private photo/video/audio/document attachments up to 25 MB. One-to-one voice and video calls use browser WebRTC and require microphone/camera permission.
 
 ## Supabase setup
 
@@ -9,6 +9,7 @@ ChitChat is a responsive social messenger with Supabase Auth, a Postgres databas
    - [`supabase/migrations/20261129_friend_requests.sql`](./supabase/migrations/20261129_friend_requests.sql)
    - [`supabase/migrations/20261130_profile_appearance.sql`](./supabase/migrations/20261130_profile_appearance.sql)
    - [`supabase/migrations/20261130_usernames.sql`](./supabase/migrations/20261130_usernames.sql)
+   - [`supabase/migrations/20261130_messenger_features.sql`](./supabase/migrations/20261130_messenger_features.sql)
 3. In **Project Settings → API**, copy the Project URL and the publishable key (or legacy `anon` key). Never use or expose the `service_role` key in this frontend.
 4. In **Authentication → URL Configuration**, set the local site URL to `http://127.0.0.1:5173` and add your deployed site origin plus `/**` to the redirect allow list so email confirmations and password resets return to the app.
 
@@ -26,6 +27,8 @@ npm run dev
 ```
 
 Open the URL Vite prints. Supabase email confirmation may be enabled by default; confirm the signup email before logging in.
+
+Voice/video calling uses a public STUN server for peer discovery. Networks that require TURN relaying may need a separately configured TURN service for reliable calls.
 
 ## Deploy to Vercel
 

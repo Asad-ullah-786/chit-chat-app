@@ -23,6 +23,7 @@ let searchSequence = 0;
 let authMode = "login";
 let passwordRecoveryMode = false;
 let avatarPreviewObjectUrl = null;
+const usernamePattern = /^[a-z0-9][a-z0-9_]{2,39}$/;
 
 const $ = (selector) => document.querySelector(selector);
 const appShell = $(".app-shell");
@@ -41,6 +42,14 @@ function escapeHtml(value) {
 
 function getInitials(name) {
   return name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toUpperCase();
+}
+
+function normalizeUsername(value) {
+  return value.trim().replace(/^@/, "").toLowerCase();
+}
+
+function chatNameMarkup(user) {
+  return `<span class="chat-name"><strong>${escapeHtml(user.display_name)}</strong>${user.username ? `<span class="chat-handle">@${escapeHtml(user.username)}</span>` : ""}</span>`;
 }
 
 function avatarColor(userId) {
@@ -113,6 +122,7 @@ function updateAuthMode() {
   $("#loginTab").setAttribute("aria-selected", String(!signup && !recovery));
   $("#signupTab").setAttribute("aria-selected", String(signup));
   $("#nameField").hidden = !signup;
+  $("#usernameField").hidden = !signup;
   $("#emailField").hidden = recovery;
   $("#confirmPasswordField").hidden = !recovery;
   $("#forgotPasswordButton").hidden = signup || recovery;
@@ -140,19 +150,24 @@ function updateAuthMode() {
 }
 
 function clearAuthErrors() {
-  ["nameError", "emailError", "passwordError", "confirmPasswordError"].forEach((id) => { $(`#${id}`).textContent = ""; });
+  ["nameError", "usernameError", "emailError", "passwordError", "confirmPasswordError"].forEach((id) => { $(`#${id}`).textContent = ""; });
 }
 
 function validateAuth() {
   clearAuthErrors();
   $("#authFeedback").textContent = "";
   const name = $("#nameInput").value.trim();
+  const username = normalizeUsername($("#usernameInput").value);
   const email = $("#emailInput").value.trim().toLowerCase();
   const password = $("#passwordInput").value;
   let valid = true;
 
   if (authMode === "signup" && (!name || Array.from(name).length > 60)) {
     $("#nameError").textContent = "Enter a name between 1 and 60 characters.";
+    valid = false;
+  }
+  if (authMode === "signup" && !usernamePattern.test(username)) {
+    $("#usernameError").textContent = "Use 3–40 letters, numbers, or underscores. Start with a letter or number.";
     valid = false;
   }
   if (authMode !== "recovery") {
@@ -174,7 +189,7 @@ function validateAuth() {
     $("#confirmPasswordError").textContent = "The passwords don't match.";
     valid = false;
   }
-  return { valid, name, email, password, confirmation };
+  return { valid, name, username, email, password, confirmation };
 }
 
 async function handleAuthSubmit(event) {
@@ -194,7 +209,7 @@ async function handleAuthSubmit(event) {
       const { data, error } = await supabase.auth.signUp({
         email: form.email,
         password: form.password,
-        options: { data: { display_name: form.name }, emailRedirectTo: window.location.origin },
+        options: { data: { display_name: form.name, username: form.username }, emailRedirectTo: window.location.origin },
       });
       if (error) throw error;
       if (data.session) {
@@ -225,7 +240,9 @@ async function handleAuthSubmit(event) {
     await startApp(data.user, data.session.access_token);
     $("#passwordInput").value = "";
   } catch (error) {
-    $("#authFeedback").textContent = error.message || "We couldn't complete that request. Please try again.";
+    $("#authFeedback").textContent = error.code === "23505" || /profiles_username_unique|username/i.test(error.message || "")
+      ? "That username is already taken. Try another one."
+      : error.message || "We couldn't complete that request. Please try again.";
   } finally {
     button.disabled = false;
     button.innerHTML = authMode === "signup"
@@ -265,6 +282,7 @@ async function handleForgotPassword() {
 function openProfileSettings() {
   if (!currentUser) return;
   $("#profileNameInput").value = currentUser.display_name;
+  $("#profileUsernameInput").value = currentUser.username;
   $("#darkModeToggle").checked = document.documentElement.dataset.theme === "dark";
   $("#profileFeedback").textContent = "";
   $("#profileFeedback").classList.remove("error");
@@ -272,7 +290,7 @@ function openProfileSettings() {
   $("#passwordChangeFeedback").classList.remove("error");
   setAvatar($("#profileAvatarPreview"), currentUser, "settings-avatar");
   $("#settingsModal").hidden = false;
-  $("#profileNameInput").focus();
+  $("#profileUsernameInput").focus();
 }
 
 function closeProfileSettings() {
@@ -315,8 +333,13 @@ function handleAvatarSelection(event) {
 async function saveProfile(event) {
   event.preventDefault();
   const name = $("#profileNameInput").value.trim();
+  const username = normalizeUsername($("#profileUsernameInput").value);
   if (!name || Array.from(name).length > 60) {
     setSettingsFeedback("#profileFeedback", "Enter a name between 1 and 60 characters.", true);
+    return;
+  }
+  if (!usernamePattern.test(username)) {
+    setSettingsFeedback("#profileFeedback", "Use 3–40 letters, numbers, or underscores. Start with a letter or number.", true);
     return;
   }
 
@@ -328,7 +351,6 @@ async function saveProfile(event) {
   button.disabled = true;
   setSettingsFeedback("#profileFeedback", "");
   try {
-    const metadata = { display_name: name };
     if (file) {
       const extensionByType = {
         "image/jpeg": "jpg",
@@ -340,18 +362,26 @@ async function saveProfile(event) {
         .from("avatars")
         .upload(uploadedAvatarPath, file, { contentType: file.type, cacheControl: "3600", upsert: false });
       if (uploadError) throw uploadError;
-      metadata.avatar_path = uploadedAvatarPath;
     }
 
-    const { data, error } = await supabase.auth.updateUser({ data: metadata });
+    const updates = { display_name: name, username };
+    if (uploadedAvatarPath) updates.avatar_path = uploadedAvatarPath;
+    const { data, error } = await supabase
+      .from("profiles")
+      .update(updates)
+      .eq("id", currentUser.id)
+      .select("username, display_name, avatar_path")
+      .single();
     if (error) throw error;
     profileSaved = true;
     currentUser = {
       ...currentUser,
-      display_name: data.user.user_metadata?.display_name || name,
-      avatar_path: data.user.user_metadata?.avatar_path || oldAvatarPath,
+      display_name: data.display_name,
+      username: data.username,
+      avatar_path: data.avatar_path || null,
     };
     $("#accountName").textContent = currentUser.display_name;
+    $("#accountUsername").textContent = `@${currentUser.username}`;
     setAvatar($("#accountAvatar"), currentUser, "avatar-user");
     try {
       await Promise.all([loadConversations(), loadFriendRequests()]);
@@ -375,9 +405,11 @@ async function saveProfile(event) {
     }
     setSettingsFeedback(
       "#profileFeedback",
-      profileSaved
-        ? "Profile saved, but some chat details could not be refreshed. Reload the page to see them."
-        : error.message || "Couldn't update your profile.",
+      error.code === "23505" || /profiles_username_unique|username/i.test(error.message || "")
+        ? "That username is already taken. Try another one."
+        : profileSaved
+          ? "Profile saved, but some chat details could not be refreshed. Reload the page to see them."
+          : error.message || "Couldn't update your profile.",
       true,
     );
   } finally {
@@ -440,6 +472,7 @@ async function loadConversations() {
     otherUser: {
       id: row.other_user_id,
       display_name: row.other_name,
+      username: row.other_username,
       avatar_path: row.other_avatar_path,
       online: false,
     },
@@ -458,6 +491,7 @@ async function loadFriendRequests() {
     otherUser: {
       id: row.other_user_id,
       display_name: row.other_name,
+      username: row.other_username,
       avatar_path: row.other_avatar_path,
     },
     direction: row.direction,
@@ -468,7 +502,7 @@ async function loadFriendRequests() {
 
 function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
   const existing = conversations.filter((conversation) => {
-    const preview = `${conversation.otherUser.display_name} ${conversation.lastMessage}`.toLowerCase();
+    const preview = `${conversation.otherUser.display_name} ${conversation.otherUser.username || ""} ${conversation.lastMessage}`.toLowerCase();
     return !filter || preview.includes(filter);
   });
   const results = filter.length >= 2
@@ -494,7 +528,7 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
       row.innerHTML = `
         ${avatarMarkup(request.otherUser, "chat-avatar")}
         <span class="chat-copy">
-          <span class="chat-person"><strong>${escapeHtml(request.otherUser.display_name)}</strong></span>
+          <span class="chat-person">${chatNameMarkup(request.otherUser)}</span>
           <span class="chat-preview-line"><span class="chat-preview">${incoming ? "Wants to connect" : "Waiting for reply"}</span></span>
         </span>
         ${incoming ? `<span class="request-actions">
@@ -526,7 +560,7 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
         ${user.online ? '<span class="online-dot"></span>' : ""}
       </span>
       <span class="chat-copy">
-        <span class="chat-person"><strong>${escapeHtml(user.display_name)}</strong><span class="chat-time">${escapeHtml(formatTime(conversation.lastMessageAt))}</span></span>
+        <span class="chat-person">${chatNameMarkup(user)}<span class="chat-time">${escapeHtml(formatTime(conversation.lastMessageAt))}</span></span>
         <span class="chat-preview-line"><span class="chat-preview">${escapeHtml(conversation.lastMessage || "Start a conversation")}</span>${conversation.unread ? `<span class="unread-badge">${conversation.unread}</span>` : ""}</span>
       </span>`;
     button.addEventListener("click", () => { void openConversation(conversation.id); });
@@ -543,14 +577,14 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
     button.disabled = outgoing;
     button.setAttribute("role", "listitem");
     button.setAttribute("aria-label", incoming
-      ? `Accept friend request from ${profile.display_name}`
+    ? `Accept friend request from ${profile.display_name}`
       : outgoing
         ? `Friend request sent to ${profile.display_name}`
         : `Send a friend request to ${profile.display_name}`);
     button.innerHTML = `
       <span class="chat-avatar-wrap">${avatarMarkup(profile, "chat-avatar")}</span>
       <span class="chat-copy">
-        <span class="chat-person"><strong>${escapeHtml(profile.display_name)}</strong></span>
+        <span class="chat-person">${chatNameMarkup(profile)}</span>
         <span class="chat-preview-line"><span class="chat-preview">${incoming ? "Accept friend request" : outgoing ? "Request sent" : "Send friend request"}</span></span>
       </span>`;
     if (incoming) {
@@ -563,7 +597,7 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
 
   if (!existing.length && !results.length && !friendRequests.length) {
     const message = filter
-      ? "No people or chats found. Search by a member's name."
+      ? "No people or chats found. Try their @username or display name."
       : "No conversations yet. Choose Add people to find someone.";
     chatList.innerHTML = `<div class="empty-search">${escapeHtml(message)}</div>`;
   }
@@ -882,16 +916,24 @@ function sendTypingState(typing) {
 async function startApp(user, accessToken) {
   if (currentUser?.id === user.id && !appShell.hidden) return;
   if (currentUser && currentUser.id !== user.id) await disconnectRealtime();
+  const { data: profile, error: profileError } = await supabase
+    .from("profiles")
+    .select("username, display_name, avatar_path")
+    .eq("id", user.id)
+    .single();
+  if (profileError) throw profileError;
   currentUser = {
     id: user.id,
     email: user.email,
-    display_name: user.user_metadata?.display_name || user.email?.split("@")[0] || "ChitChat member",
-    avatar_path: user.user_metadata?.avatar_path || null,
+    username: profile.username,
+    display_name: profile.display_name,
+    avatar_path: profile.avatar_path,
   };
   authScreen.hidden = true;
   appShell.hidden = false;
   if (accessToken) await supabase.realtime.setAuth(accessToken);
   $("#accountName").textContent = currentUser.display_name;
+  $("#accountUsername").textContent = `@${currentUser.username}`;
   setAvatar($("#accountAvatar"), currentUser, "avatar-user");
   $("#messageInput").disabled = true;
   $("#sendMessageButton").disabled = true;

@@ -1,6 +1,6 @@
 # ChitChat
 
-ChitChat is a responsive messenger with Supabase Auth, a Postgres database, row-level security, and Realtime friend requests, messages, and typing updates. Search for a member by display name, send a friend request, and the recipient can accept or decline it. Accepting creates a direct conversation for both members. Users can also recover/change passwords, edit their name and avatar, and choose a saved light/dark theme.
+ChitChat is a responsive social messenger with Supabase Auth, a Postgres database, row-level security, and Realtime friend requests, messages, and typing updates. Every member has a unique username; search by `@username` or display name, send a friend request, and start a direct conversation after it is accepted. Users can also recover/change passwords, edit their name, username, and avatar, and choose a saved light/dark theme.
 
 ## Supabase setup
 
@@ -8,6 +8,7 @@ ChitChat is a responsive messenger with Supabase Auth, a Postgres database, row-
 2. In **SQL Editor**, run [`supabase/schema.sql`](./supabase/schema.sql) for a new project. For an existing ChitChat project, run these migrations in order:
    - [`supabase/migrations/20261129_friend_requests.sql`](./supabase/migrations/20261129_friend_requests.sql)
    - [`supabase/migrations/20261130_profile_appearance.sql`](./supabase/migrations/20261130_profile_appearance.sql)
+   - [`supabase/migrations/20261130_usernames.sql`](./supabase/migrations/20261130_usernames.sql)
 3. In **Project Settings → API**, copy the Project URL and the publishable key (or legacy `anon` key). Never use or expose the `service_role` key in this frontend.
 4. In **Authentication → URL Configuration**, set the local site URL to `http://127.0.0.1:5173` and add your deployed site origin plus `/**` to the redirect allow list so email confirmations and password resets return to the app.
 

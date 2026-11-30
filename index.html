@@ -33,6 +33,7 @@
           <div class="account-copy">
             <span class="eyebrow">YOUR ACCOUNT</span>
             <strong id="accountName">Jamie Parker</strong>
+            <span class="account-username" id="accountUsername">@username</span>
           </div>
           <button class="icon-button account-menu" id="settingsButton" aria-label="Profile and settings" title="Profile and settings">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.3"/><path d="M5.2 20a6.8 6.8 0 0 1 13.6 0M19 4v5m-2.5-2.5h5"/></svg>
@@ -52,7 +53,7 @@
 
         <label class="search-box" for="chatSearch">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg>
-          <input id="chatSearch" type="search" placeholder="Find people or chats" autocomplete="off" />
+          <input id="chatSearch" type="search" placeholder="Search @username or name" autocomplete="off" />
           <kbd>⌘ K</kbd>
         </label>
 
@@ -152,6 +153,12 @@
             <input id="nameInput" type="text" placeholder="e.g. Jamie Parker" maxlength="60" autocomplete="name" />
             <span class="field-error" id="nameError"></span>
           </div>
+          <div class="form-field" id="usernameField" hidden>
+            <label for="usernameInput">Choose a username</label>
+            <input id="usernameInput" type="text" placeholder="e.g. jamie_parker" minlength="3" maxlength="40" autocomplete="username" autocapitalize="none" spellcheck="false" />
+            <span class="field-hint">3–40 letters, numbers, or underscores. Must be unique.</span>
+            <span class="field-error" id="usernameError"></span>
+          </div>
           <div class="form-field" id="emailField">
             <label for="emailInput">Email address</label>
             <input id="emailInput" type="email" placeholder="you@example.com" autocomplete="email" />
@@ -208,6 +215,9 @@
           </div>
           <label class="settings-label" for="profileNameInput">Display name</label>
           <input class="settings-input" id="profileNameInput" type="text" maxlength="60" autocomplete="name" required />
+          <label class="settings-label" for="profileUsernameInput">Username</label>
+          <input class="settings-input" id="profileUsernameInput" type="text" minlength="3" maxlength="40" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+          <p class="settings-hint">3–40 letters, numbers, or underscores. Others can find you by this username.</p>
           <p class="settings-feedback" id="profileFeedback" role="status" aria-live="polite"></p>
           <button class="settings-submit" id="saveProfileButton" type="submit">Save profile</button>
         </form>

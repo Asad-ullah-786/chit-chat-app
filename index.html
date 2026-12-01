@@ -21,6 +21,10 @@
         <button class="nav-item active" id="navInbox" type="button" aria-label="Inbox" title="Inbox">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v13a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 18.5z"/><path d="M4 15h4l1.5 2h5L16 15h4"/></svg>
         </button>
+        <button class="nav-item notification-nav-item" id="notificationsButton" type="button" aria-label="Notifications" title="Notifications">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
+          <span class="notification-badge" id="notificationBadge" hidden></span>
+        </button>
         <button class="nav-item" id="navPeople" type="button" aria-label="Find people" title="Find people">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M18 8v6m-3-3h6"/></svg>
         </button>
@@ -113,6 +117,7 @@
             </button>
           </div>
         </header>
+        <div class="message-search-results" id="messageSearchResults" role="listbox" aria-label="Message search results" hidden></div>
 
         <div class="message-area" id="messageArea">
           <button class="load-older-button" id="loadOlderButton" type="button" hidden>Load earlier messages</button>
@@ -168,7 +173,7 @@
             <span class="eyebrow">CHITCHAT CALL</span>
             <h2 id="callTitle">Voice call</h2>
           </div>
-          <span id="callStatus" class="call-status">Connecting…</span>
+          <div class="call-status-wrap"><span id="callStatus" class="call-status">Connecting…</span><time id="callDuration" class="call-duration" aria-live="polite"></time></div>
         </header>
         <div class="call-stage">
           <div class="call-placeholder" id="callPlaceholder">
@@ -178,6 +183,7 @@
           <video id="remoteCallVideo" class="remote-call-video" autoplay playsinline hidden></video>
           <video id="localCallVideo" class="local-call-video" autoplay playsinline muted hidden></video>
           <audio id="remoteCallAudio" autoplay></audio>
+          <div class="remote-call-grid" id="remoteCallGrid" hidden></div>
         </div>
         <div class="call-actions" id="incomingCallActions" hidden>
           <button type="button" class="call-button accept-call" id="acceptCallButton">Accept</button>
@@ -190,6 +196,27 @@
         </div>
       </div>
     </section>
+    <section class="settings-overlay" id="notificationsModal" hidden>
+      <button class="settings-backdrop" id="notificationsBackdrop" type="button" aria-label="Close notifications"></button>
+      <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="notificationsTitle">
+        <header class="settings-header">
+          <div>
+            <span class="eyebrow">YOUR UPDATES</span>
+            <h2 id="notificationsTitle">Notifications</h2>
+          </div>
+          <button type="button" class="icon-button settings-close" id="closeNotificationsButton" aria-label="Close notifications">×</button>
+        </header>
+        <div class="notification-toolbar">
+          <p class="settings-feedback" id="notificationsFeedback" role="status" aria-live="polite"></p>
+          <button class="settings-utility-button" id="markNotificationsReadButton" type="button">Mark all read</button>
+        </div>
+        <div class="notification-list" id="notificationList" aria-live="polite"></div>
+      </div>
+    </section>
+    <div class="upload-progress-wrap" id="uploadProgressWrap" role="status" aria-live="polite" hidden>
+      <progress id="uploadProgress" max="100" value="0" aria-label="File upload progress"></progress>
+      <span id="uploadProgressLabel">Uploading · 0%</span>
+    </div>
 
     <section class="auth-screen" id="authScreen" aria-label="Sign in to ChitChat">
       <div class="auth-decoration decoration-one"></div>
@@ -316,6 +343,17 @@
         </div>
         <div class="settings-section theme-setting">
           <div>
+            <h3>Last seen</h3>
+            <p class="settings-hint">Let accepted friends and group members see when you were last active.</p>
+          </div>
+          <label class="theme-switch" for="lastSeenToggle">
+            <span>Share status</span>
+            <input id="lastSeenToggle" type="checkbox" checked />
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div class="settings-section theme-setting">
+          <div>
             <h3>Notifications</h3>
             <p class="settings-hint">Show browser alerts for new messages while ChitChat is in the background.</p>
           </div>
@@ -339,6 +377,11 @@
         <section class="settings-section">
           <h3>Blocked accounts</h3>
           <div id="blockedUsersList" class="blocked-users-list"></div>
+        </section>
+        <section class="settings-section" id="reportReviewSection" hidden>
+          <h3>Safety reports</h3>
+          <p class="settings-hint">Review and update member-submitted reports.</p>
+          <button class="settings-utility-button" id="openReportDashboardButton" type="button">Open report dashboard</button>
         </section>
       </div>
     </section>
@@ -374,6 +417,11 @@
           </div>
           <button type="button" class="icon-button settings-close" id="closeGroupManageButton" aria-label="Close group settings">×</button>
         </header>
+        <label class="group-photo-field" id="groupPhotoField" for="groupAvatarInput" hidden>
+          <span>Group photo</span>
+          <input class="settings-input" id="groupAvatarInput" type="file" accept="image/png,image/jpeg,image/webp" />
+          <small>PNG, JPEG or WebP · up to 5 MB</small>
+        </label>
         <form id="groupRenameForm" class="settings-section">
           <label class="settings-label" for="groupRenameInput">Group name</label>
           <input class="settings-input" id="groupRenameInput" type="text" maxlength="60" required />
@@ -389,6 +437,20 @@
           <div class="group-friends-list" id="groupAddFriendsList" role="group" aria-label="Friends to add"></div>
           <button class="settings-submit secondary-submit" id="addGroupMembersButton" type="submit">Add selected friends</button>
         </form>
+      </div>
+    </section>
+    <section class="settings-overlay" id="adminReportsModal" hidden>
+      <button class="settings-backdrop" id="adminReportsBackdrop" type="button" aria-label="Close safety reports"></button>
+      <div class="settings-dialog group-dialog" role="dialog" aria-modal="true" aria-labelledby="adminReportsTitle">
+        <header class="settings-header">
+          <div>
+            <span class="eyebrow">CHITCHAT SAFETY</span>
+            <h2 id="adminReportsTitle">Report review</h2>
+          </div>
+          <button type="button" class="icon-button settings-close" id="closeAdminReportsButton" aria-label="Close safety reports">×</button>
+        </header>
+        <p class="settings-feedback" id="adminReportsFeedback" role="status" aria-live="polite"></p>
+        <div class="report-list" id="adminReportsList" aria-live="polite"></div>
       </div>
     </section>
 

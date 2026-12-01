@@ -15,8 +15,12 @@ let friendRequests = [];
 let searchResults = [];
 let blockedUsers = [];
 let blockedContacts = [];
+let notifications = [];
 let activeChatId = null;
 let activeMessages = [];
+let messageSearchResults = [];
+let messageSearchSequence = 0;
+let messageSearchTimeout = null;
 let conversationChannel = null;
 let inboxChannel = null;
 let conversationOpenSequence = 0;
@@ -30,13 +34,16 @@ let pendingAttachment = null;
 let activeCall = null;
 let incomingCall = null;
 let callTimeout = null;
+let callDurationInterval = null;
+let callStartedAt = null;
+let presenceHeartbeat = null;
 let showingArchived = false;
 let hasOlderMessages = false;
 let loadingOlderMessages = false;
 let managingGroupId = null;
 const earlyCallCandidates = new Map();
 const messagePageSize = 50;
-const messageColumns = "id, conversation_id, sender_id, body, created_at, edited_at, reply_to, attachment_path, attachment_name, attachment_mime, attachment_size, sender:profiles!messages_sender_id_fkey(id, display_name, username, avatar_path)";
+const messageColumns = "id, conversation_id, sender_id, body, created_at, delivered_at, edited_at, reply_to, attachment_path, attachment_name, attachment_mime, attachment_size, sender:profiles!messages_sender_id_fkey(id, display_name, username, avatar_path)";
 const messageEmojis = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 const allowedAttachmentTypes = new Set([
   "image/jpeg", "image/png", "image/webp", "image/gif",
@@ -61,6 +68,35 @@ const messagesNode = $("#messages");
 const messageArea = $("#messageArea");
 
 document.documentElement.dataset.theme = localStorage.getItem("chitchat-theme") === "dark" ? "dark" : "light";
+
+async function getCallIceServers() {
+  const iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+  if (config.VITE_TURN_ENABLED !== "true") return iceServers;
+  const { data, error } = await supabase.functions.invoke("ice-servers");
+  if (error) throw new Error(`Couldn't retrieve secure TURN credentials: ${error.message}`);
+  if (!Array.isArray(data?.iceServers) || !data.iceServers.length) {
+    throw new Error("The ICE server endpoint returned no TURN servers.");
+  }
+  return data.iceServers;
+}
+
+function showUploadProgress() {
+  $("#uploadProgressWrap").hidden = false;
+  updateUploadProgress(0, 100);
+}
+
+function updateUploadProgress(loaded, total) {
+  const progress = $("#uploadProgress");
+  const percent = total ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+  progress.value = percent;
+  progress.setAttribute("aria-valuetext", `Uploading ${percent}%`);
+  $("#uploadProgressLabel").textContent = `Uploading · ${percent}%`;
+}
+
+function hideUploadProgress() {
+  $("#uploadProgressWrap").hidden = true;
+  $("#uploadProgress").value = 0;
+}
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -100,14 +136,54 @@ function formatTime(value) {
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-function getAvatarUrl(avatarPath) {
+function getAvatarUrl(avatarPath, isGroup = false) {
   if (!avatarPath || !supabase) return "";
-  return supabase.storage.from("avatars").getPublicUrl(avatarPath).data.publicUrl;
+  return supabase.storage.from(isGroup ? "group-avatars" : "avatars").getPublicUrl(avatarPath).data.publicUrl;
+}
+
+function uploadStorageObject(bucket, path, file, onProgress = () => {}) {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (error) throw error;
+      if (!data.session?.access_token) throw new Error("Sign in again before uploading files.");
+      const request = new XMLHttpRequest();
+      const objectPath = path.split("/").map(encodeURIComponent).join("/");
+      request.open("POST", `${supabaseUrl}/storage/v1/object/${bucket}/${objectPath}`);
+      request.setRequestHeader("apikey", supabaseKey);
+      request.setRequestHeader("Authorization", `Bearer ${data.session.access_token}`);
+      request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      request.setRequestHeader("Cache-Control", "max-age=3600");
+      request.setRequestHeader("x-upsert", "false");
+      request.upload.addEventListener("progress", (event) => {
+        if (event.lengthComputable) onProgress(event.loaded, event.total);
+      });
+      request.addEventListener("load", () => {
+        if (request.status >= 200 && request.status < 300) {
+          resolve();
+          return;
+        }
+        let response;
+        try {
+          response = JSON.parse(request.responseText);
+        } catch {
+          response = null;
+        }
+        reject(new Error(response?.message || response?.error || `Storage upload failed (${request.status}).`));
+      });
+      request.addEventListener("error", () => reject(new Error("The file upload failed because of a network error.")));
+      request.addEventListener("timeout", () => reject(new Error("The file upload timed out. Please try again.")));
+      request.timeout = 120000;
+      request.send(file);
+    } catch (error) {
+      reject(error);
+    }
+  });
 }
 
 function avatarMarkup(user, className) {
   const name = user.display_name || user.name || "User";
-  const imageUrl = getAvatarUrl(user.avatar_path);
+  const imageUrl = getAvatarUrl(user.avatar_path, user.isGroup);
   return `<span class="avatar ${className}" style="--avatar-bg:${avatarColor(user.id)}" aria-label="${escapeHtml(name)}">${imageUrl ? `<img src="${escapeHtml(imageUrl)}" alt="" loading="lazy" />` : escapeHtml(getInitials(name))}</span>`;
 }
 
@@ -115,7 +191,7 @@ function setAvatar(element, user, className) {
   element.className = `avatar ${className}`;
   element.style.setProperty("--avatar-bg", avatarColor(user.id));
   const name = user.display_name || user.name || "User";
-  const imageUrl = getAvatarUrl(user.avatar_path);
+  const imageUrl = getAvatarUrl(user.avatar_path, user.isGroup);
   element.replaceChildren();
   if (imageUrl) {
     const image = document.createElement("img");
@@ -321,6 +397,18 @@ function openProfileSettings(event) {
   $("#profileUsernameInput").value = currentUser.username;
   $("#profileBioInput").value = currentUser.bio || "";
   $("#darkModeToggle").checked = document.documentElement.dataset.theme === "dark";
+  void supabase.from("user_presence")
+    .select("show_last_seen")
+    .eq("user_id", currentUser.id)
+    .maybeSingle()
+    .then(({ data, error }) => {
+      if (error) throw error;
+      if (currentUser) $("#lastSeenToggle").checked = data?.show_last_seen ?? true;
+    })
+    .catch((error) => {
+      console.error("Could not load last-seen settings.", error);
+      setSettingsFeedback("#profileFeedback", error.message || "Couldn't load privacy settings.", true);
+    });
   const notificationsToggle = $("#browserNotificationsToggle");
   notificationsToggle.disabled = !("Notification" in window) || Notification.permission === "denied";
   notificationsToggle.checked = "Notification" in window
@@ -333,6 +421,13 @@ function openProfileSettings(event) {
   $("#passwordChangeFeedback").classList.remove("error");
   setAvatar($("#profileAvatarPreview"), currentUser, "settings-avatar");
   void renderBlockedUsers();
+  $("#reportReviewSection").hidden = true;
+  void supabase.rpc("can_review_reports")
+    .then(({ data, error }) => {
+      if (error) throw error;
+      if (!$("#settingsModal").hidden) $("#reportReviewSection").hidden = !data;
+    })
+    .catch((error) => console.error("Could not check report-review access.", error));
   $("#settingsModal").hidden = false;
   $("#profileUsernameInput").focus();
 }
@@ -358,6 +453,94 @@ async function copyUsername() {
   } catch (error) {
     setSettingsFeedback("#profileFeedback", error.message || "Couldn't copy your username.", true);
   }
+}
+
+function reportStatusLabel(status) {
+  return ({
+    open: "Open",
+    in_review: "In review",
+    resolved: "Resolved",
+    dismissed: "Dismissed",
+  })[status] || status;
+}
+
+async function openReportDashboard() {
+  $("#adminReportsModal").hidden = false;
+  $("#adminReportsList").replaceChildren();
+  $("#adminReportsFeedback").textContent = "Loading reports…";
+  $("#adminReportsFeedback").classList.remove("error");
+  await loadReportDashboard();
+}
+
+async function loadReportDashboard() {
+  try {
+    const { data, error } = await supabase.rpc("list_user_reports");
+    if (error) throw error;
+    const list = $("#adminReportsList");
+    list.replaceChildren();
+    if (!data?.length) {
+      $("#adminReportsFeedback").textContent = "No reports to review.";
+      return;
+    }
+    $("#adminReportsFeedback").textContent = `${data.length} report${data.length === 1 ? "" : "s"}`;
+    data.forEach((report) => {
+      const card = document.createElement("article");
+      card.className = "report-card";
+      const title = document.createElement("strong");
+      title.textContent = `${report.category} · ${reportStatusLabel(report.status)}`;
+      const parties = document.createElement("p");
+      parties.textContent = `${report.reporter_name} reported ${report.reported_name}`;
+      const details = document.createElement("p");
+      details.textContent = report.details || "No additional details.";
+      const date = document.createElement("time");
+      date.dateTime = report.created_at;
+      date.textContent = new Date(report.created_at).toLocaleString();
+      const controls = document.createElement("div");
+      controls.className = "report-controls";
+      const status = document.createElement("select");
+      status.className = "settings-input";
+      status.setAttribute("aria-label", `Status for report ${report.report_id}`);
+      ["open", "in_review", "resolved", "dismissed"].forEach((value) => {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = reportStatusLabel(value);
+        option.selected = value === report.status;
+        status.append(option);
+      });
+      const save = document.createElement("button");
+      save.type = "button";
+      save.className = "settings-utility-button";
+      save.textContent = "Save status";
+      save.addEventListener("click", async () => {
+        save.disabled = true;
+        try {
+          const { error: updateError } = await supabase.rpc("update_user_report", {
+            target_report_id: report.report_id,
+            target_status: status.value,
+          });
+          if (updateError) throw updateError;
+          $("#adminReportsFeedback").textContent = "Report status updated.";
+          await loadReportDashboard();
+        } catch (error) {
+          $("#adminReportsFeedback").textContent = error.message || "Couldn't update the report.";
+          $("#adminReportsFeedback").classList.add("error");
+        } finally {
+          save.disabled = false;
+        }
+      });
+      controls.append(status, save);
+      card.append(title, parties, details, date, controls);
+      list.append(card);
+    });
+  } catch (error) {
+    console.error("Could not load the report dashboard.", error);
+    $("#adminReportsFeedback").textContent = error.message || "Couldn't load the report dashboard.";
+    $("#adminReportsFeedback").classList.add("error");
+  }
+}
+
+function closeReportDashboard() {
+  $("#adminReportsModal").hidden = true;
 }
 
 function setSettingsFeedback(selector, message, isError = false) {
@@ -419,10 +602,8 @@ async function saveProfile(event) {
         "image/webp": "webp",
       };
       uploadedAvatarPath = `${currentUser.id}/${crypto.randomUUID()}.${extensionByType[file.type]}`;
-      const { error: uploadError } = await supabase.storage
-        .from("avatars")
-        .upload(uploadedAvatarPath, file, { contentType: file.type, cacheControl: "3600", upsert: false });
-      if (uploadError) throw uploadError;
+      showUploadProgress();
+      await uploadStorageObject("avatars", uploadedAvatarPath, file, updateUploadProgress);
     }
 
     const updates = { display_name: name, username, bio };
@@ -475,6 +656,7 @@ async function saveProfile(event) {
       true,
     );
   } finally {
+    hideUploadProgress();
     button.disabled = false;
   }
 }
@@ -590,6 +772,106 @@ async function renderBlockedUsers() {
     row.querySelector("[data-unblock-user]").addEventListener("click", () => { void unblockUser(profile); });
     list.appendChild(row);
   });
+}
+
+async function loadNotifications() {
+  const { data, error } = await supabase
+    .from("notifications")
+    .select("id, conversation_id, actor_id, actor_name, body, read_at, created_at")
+    .order("created_at", { ascending: false })
+    .limit(50);
+  if (error) throw error;
+  notifications = data || [];
+  renderNotifications();
+}
+
+function renderNotifications() {
+  const unreadCount = notifications.filter((notification) => !notification.read_at).length;
+  const badge = $("#notificationBadge");
+  badge.hidden = unreadCount === 0;
+  badge.textContent = unreadCount > 9 ? "9+" : String(unreadCount);
+  const list = $("#notificationList");
+  list.replaceChildren();
+  if (!notifications.length) {
+    const empty = document.createElement("p");
+    empty.className = "notification-empty";
+    empty.textContent = "You are all caught up.";
+    list.append(empty);
+    return;
+  }
+  notifications.forEach((notification) => {
+    const conversation = conversations.find((item) => item.id === notification.conversation_id);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `notification-item${notification.read_at ? "" : " unread"}`;
+    button.dataset.notificationId = notification.id;
+    const title = document.createElement("strong");
+    title.textContent = notification.actor_name || conversation?.otherUser.display_name || "New message";
+    const body = document.createElement("span");
+    body.textContent = notification.body || "Sent an attachment";
+    const time = document.createElement("time");
+    time.dateTime = notification.created_at;
+    time.textContent = formatTime(notification.created_at);
+    button.append(title, body, time);
+    button.addEventListener("click", () => { void openNotification(notification); });
+    list.append(button);
+  });
+}
+
+async function markNotificationsRead(conversationId = null, notificationId = null) {
+  if (!currentUser) return;
+  let query = supabase.from("notifications")
+    .update({ read_at: new Date().toISOString() })
+    .eq("recipient_id", currentUser.id)
+    .is("read_at", null);
+  if (conversationId) query = query.eq("conversation_id", conversationId);
+  if (notificationId) query = query.eq("id", notificationId);
+  const { data, error } = await query.select("id, read_at");
+  if (error) {
+    console.error("Could not mark notifications as read.", error);
+    $("#notificationsFeedback").textContent = error.message || "Couldn't mark notifications as read.";
+    $("#notificationsFeedback").classList.add("error");
+    return;
+  }
+  const updated = new Map((data || []).map((notification) => [notification.id, notification.read_at]));
+  notifications = notifications.map((notification) => (
+    updated.has(notification.id) ? { ...notification, read_at: updated.get(notification.id) } : notification
+  ));
+  renderNotifications();
+  $("#notificationsFeedback").textContent = data?.length ? "Notifications marked as read." : "No unread notifications.";
+  $("#notificationsFeedback").classList.remove("error");
+}
+
+async function openNotification(notification) {
+  await markNotificationsRead(null, notification.id);
+  $("#notificationsModal").hidden = true;
+  if (!conversations.some((item) => item.id === notification.conversation_id)) {
+    try {
+      await loadConversations();
+    } catch (error) {
+      console.error("Could not open the notification conversation.", error);
+      showPeopleFeedback(error.message || "Couldn't load that conversation.", true);
+      return;
+    }
+  }
+  if (conversations.some((item) => item.id === notification.conversation_id)) {
+    await openConversation(notification.conversation_id);
+  }
+}
+
+function openNotifications() {
+  $("#notificationsFeedback").textContent = "";
+  $("#notificationsFeedback").classList.remove("error");
+  $("#notificationsModal").hidden = false;
+  void loadNotifications().catch((error) => {
+    console.error("Could not load notifications.", error);
+    $("#notificationsFeedback").textContent = error.message || "Couldn't load notifications.";
+    $("#notificationsFeedback").classList.add("error");
+  });
+}
+
+function closeNotifications() {
+  $("#notificationsModal").hidden = true;
 }
 
 async function unblockUser(profile) {
@@ -1091,6 +1373,7 @@ function renderMessages({ scrollToBottom = true } = {}) {
     const seen = mine
       && conversation?.otherLastReadAt
       && new Date(conversation.otherLastReadAt) >= new Date(message.created_at);
+    const delivered = mine && Boolean(message.delivered_at);
     const reply = activeMessages.find((item) => item.id === message.reply_to);
     const row = document.createElement("div");
     row.className = `message-row${mine ? " mine" : ""}`;
@@ -1117,7 +1400,7 @@ function renderMessages({ scrollToBottom = true } = {}) {
         ${actionsMarkup}
         ${renderMessageReactions(message)}
         ${conversation?.isGroup && !mine ? `<span class="group-sender-name">${escapeHtml(message.sender?.display_name || "Member")}</span>` : ""}
-        <div class="message-meta"><time datetime="${escapeHtml(message.created_at)}">${escapeHtml(formatTime(message.created_at))}</time>${message.edited_at ? "<span>edited</span>" : ""}${mine ? `<span class="message-status${seen ? " seen" : ""}" aria-label="${seen ? "Seen" : "Sent"}">${seen ? "✓✓" : "✓"}</span>` : ""}</div>
+        <div class="message-meta"><time datetime="${escapeHtml(message.created_at)}">${escapeHtml(formatTime(message.created_at))}</time>${message.edited_at ? "<span>edited</span>" : ""}${mine ? `<span class="message-status${seen ? " seen" : delivered ? " delivered" : ""}" aria-label="${seen ? "Seen" : delivered ? "Delivered" : "Sent"}">${seen || delivered ? "✓✓" : "✓"}</span>` : ""}</div>
       </div>`;
     row.style.animationDelay = `${Math.min(index, 6) * 18}ms`;
     messagesNode.appendChild(row);
@@ -1129,21 +1412,128 @@ function renderMessages({ scrollToBottom = true } = {}) {
 }
 
 function applyMessageSearch() {
-  const query = $("#messageSearchInput").value.trim().toLocaleLowerCase();
+  const query = $("#messageSearchInput").value.trim();
   const rows = [...messagesNode.querySelectorAll(".message-row")];
-  let matches = 0;
+  const resultIds = new Set(messageSearchResults.map((message) => message.id));
+  let visibleMatches = 0;
   rows.forEach((row) => {
-    const message = activeMessages.find((item) => item.id === row.dataset.messageId);
-    const content = `${message?.body || ""} ${message?.attachment_name || ""}`.toLocaleLowerCase();
-    const matched = !query || content.includes(query);
+    const matched = query.length < 2 || resultIds.has(row.dataset.messageId);
     row.hidden = !matched;
-    if (matched) matches += 1;
+    if (matched) visibleMatches += 1;
   });
   $("#messageSearchInput").setAttribute(
     "aria-description",
-    query ? `${matches} matching messages in the loaded history` : "Search loaded message history",
+    query.length >= 2 ? `${messageSearchResults.length} matching messages in this conversation` : "Search the complete conversation history",
   );
-  $("#messageSearchCount").textContent = query ? `${matches} found` : "";
+  $("#messageSearchCount").textContent = query.length >= 2
+    ? `${messageSearchResults.length} found`
+    : query ? "Type at least 2 characters" : "";
+  $("#messageSearchResults").hidden = query.length < 2;
+  if (query.length >= 2) renderMessageSearchResults();
+  else $("#messageSearchResults").replaceChildren();
+}
+
+function renderMessageSearchResults() {
+  const container = $("#messageSearchResults");
+  container.replaceChildren();
+  if (!messageSearchResults.length) {
+    const empty = document.createElement("p");
+    empty.className = "search-result-empty";
+    empty.textContent = "No matching messages in this conversation.";
+    container.appendChild(empty);
+    return;
+  }
+  messageSearchResults.forEach((message) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "message-search-result";
+    button.dataset.searchMessageId = message.id;
+    const heading = document.createElement("span");
+    heading.className = "message-search-result-heading";
+    const sender = document.createElement("strong");
+    sender.textContent = message.sender?.display_name || (message.sender_id === currentUser.id ? "You" : "Member");
+    const time = document.createElement("time");
+    time.dateTime = message.created_at;
+    time.textContent = formatTime(message.created_at);
+    heading.append(sender, time);
+    const preview = document.createElement("span");
+    preview.className = "message-search-result-preview";
+    preview.textContent = message.body || message.attachment_name || "Attachment";
+    button.append(heading, preview);
+    button.addEventListener("click", () => { void jumpToSearchResult(message.id); });
+    container.appendChild(button);
+  });
+}
+
+async function searchFullHistory(query) {
+  const normalizedQuery = query.trim();
+  const sequence = ++messageSearchSequence;
+  if (normalizedQuery.length < 2 || !activeChatId) {
+    messageSearchResults = [];
+    applyMessageSearch();
+    return;
+  }
+  const conversationId = activeChatId;
+  $("#messageSearchCount").textContent = "Searching…";
+  try {
+    const { data, error } = await supabase.rpc("search_messages", {
+      target_conversation_id: conversationId,
+      search_term: normalizedQuery,
+      result_limit: 100,
+    });
+    if (error) throw error;
+    if (sequence !== messageSearchSequence || activeChatId !== conversationId) return;
+    const hydrated = await hydrateMessages(data || []);
+    const senderIds = [...new Set(hydrated.map((message) => message.sender_id).filter(Boolean))];
+    if (senderIds.length) {
+      const { data: senders, error: senderError } = await supabase
+        .from("profiles")
+        .select("id, display_name, username, avatar_path")
+        .in("id", senderIds);
+      if (senderError) throw senderError;
+      const sendersById = new Map((senders || []).map((sender) => [sender.id, sender]));
+      messageSearchResults = hydrated.map((message) => ({
+        ...message,
+        sender: sendersById.get(message.sender_id) || null,
+      }));
+    } else {
+      messageSearchResults = hydrated;
+    }
+    if (sequence === messageSearchSequence) applyMessageSearch();
+  } catch (error) {
+    if (sequence !== messageSearchSequence) return;
+    console.error("Could not search conversation history.", error);
+    messageSearchResults = [];
+    applyMessageSearch();
+    showChatFeedback(error.message || "Couldn't search the full conversation history.");
+  }
+}
+
+async function jumpToSearchResult(messageId) {
+  const conversationId = activeChatId;
+  const button = $("#messageSearchResults").querySelector(`[data-search-message-id="${CSS.escape(messageId)}"]`);
+  if (button) button.disabled = true;
+  try {
+    while (
+      activeChatId === conversationId
+      && !activeMessages.some((message) => message.id === messageId)
+      && hasOlderMessages
+    ) {
+      const loaded = await loadOlderMessages();
+      if (!loaded) break;
+    }
+    if (activeChatId !== conversationId) return;
+    const row = messagesNode.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
+    if (!row) {
+      showChatFeedback("This message could not be loaded. Try searching again.");
+      return;
+    }
+    row.scrollIntoView({ behavior: "smooth", block: "center" });
+    row.classList.add("search-result-highlight");
+    window.setTimeout(() => row.classList.remove("search-result-highlight"), 1800);
+  } finally {
+    if (button?.isConnected) button.disabled = false;
+  }
 }
 
 function updateReplyBanner() {
@@ -1261,6 +1651,7 @@ async function openGroupManager(conversation) {
     $("#groupRenameInput").disabled = !isAdmin;
     $("#renameGroupButton").hidden = !isAdmin;
     $("#addGroupMembersForm").hidden = !isAdmin;
+    $("#groupPhotoField").hidden = !isAdmin;
     if (!isAdmin) return;
     const memberIds = new Set((members || []).map((member) => member.user_id));
     const friends = conversations
@@ -1283,6 +1674,43 @@ async function openGroupManager(conversation) {
   } catch (error) {
     feedback.textContent = error.message || "Couldn't load group details.";
     feedback.classList.add("error");
+  }
+}
+
+async function handleGroupAvatarChange(event) {
+  const input = event.currentTarget;
+  const file = input.files?.[0];
+  const conversation = conversations.find((item) => item.id === managingGroupId);
+  if (!file || !conversation?.isGroup) return;
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 5 * 1024 * 1024) {
+    setSettingsFeedback("#groupManageFeedback", "Choose a PNG, JPEG, or WebP image smaller than 5 MB.", true);
+    input.value = "";
+    return;
+  }
+  const path = `${conversation.id}/groups/${currentUser.id}/${crypto.randomUUID()}`;
+  input.disabled = true;
+  try {
+    showUploadProgress();
+    await uploadStorageObject("group-avatars", path, file, updateUploadProgress);
+    const { error: updateError } = await supabase.rpc("set_group_avatar", {
+      target_conversation_id: conversation.id,
+      target_avatar_path: path,
+    });
+    if (updateError) {
+      const { error: cleanupError } = await supabase.storage.from("group-avatars").remove([path]);
+      if (cleanupError) console.error("Could not clean up the rejected group photo.", cleanupError);
+      throw updateError;
+    }
+    await loadConversations();
+    if (activeChatId === conversation.id) await openConversation(conversation.id);
+    await openGroupManager(conversations.find((item) => item.id === conversation.id) || conversation);
+    setSettingsFeedback("#groupManageFeedback", "Group photo updated.");
+  } catch (error) {
+    setSettingsFeedback("#groupManageFeedback", error.message || "Couldn't update the group photo.", true);
+  } finally {
+    hideUploadProgress();
+    input.disabled = false;
+    input.value = "";
   }
 }
 
@@ -1472,13 +1900,30 @@ async function markConversationRead(conversationId) {
     conversation.myLastReadAt = lastReadAt;
   }
   renderChatList();
+  await markConversationDelivered(conversationId);
+  await markNotificationsRead(conversationId);
   await broadcastReadReceipt(conversationId, lastReadAt);
+}
+
+async function markConversationDelivered(conversationId) {
+  const { error } = await supabase.rpc("mark_conversation_delivered", {
+    target_conversation_id: conversationId,
+  });
+  if (error) {
+    console.error("Could not update message delivery receipts.", error);
+    if (activeChatId === conversationId) showChatFeedback(error.message || "Messages loaded, but delivery receipts could not be updated.");
+  }
 }
 
 function updatePresence() {
   if (!conversationChannel) return;
   const presence = conversationChannel.presenceState();
-  const others = Object.values(presence).flat().filter((state) => state.user_id !== currentUser.id);
+  const othersByUser = new Map(
+    Object.values(presence).flat()
+      .filter((state) => state.user_id !== currentUser.id)
+      .map((state) => [state.user_id, state]),
+  );
+  const others = [...othersByUser.values()];
   const online = others.length > 0;
   const typing = others.some((state) => state.typing);
   const activeConversation = conversations.find((conversation) => conversation.id === activeChatId);
@@ -1487,15 +1932,60 @@ function updatePresence() {
   $("#recipientStatus").textContent = activeConversation?.isGroup
     ? `${activeConversation.otherUser.memberCount} members · ${others.length} online`
     : online ? "Active now" : "Away";
+  if (!activeConversation?.isGroup && activeConversation) {
+    void loadPeerLastSeen(activeConversation.otherUser.id, activeChatId);
+  }
   $("#typingRow").hidden = !typing;
   renderChatList();
 }
 
+async function loadPeerLastSeen(userId, conversationId) {
+  const { data, error } = await supabase
+    .from("user_presence")
+    .select("last_seen_at, show_last_seen")
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) {
+    console.error("Could not load a contact's last-seen status.", error);
+    return;
+  }
+  const conversation = conversations.find((item) => item.id === conversationId);
+  if (
+    activeChatId !== conversationId
+    || conversation?.otherUser.online
+    || !data?.show_last_seen
+    || !data.last_seen_at
+  ) return;
+  $("#recipientStatus").textContent = `Last seen ${formatTime(data.last_seen_at)}`;
+}
+
+async function updateMyPresence() {
+  if (!currentUser) return;
+  const { error } = await supabase.rpc("update_my_presence");
+  if (error) console.error("Could not update your last-seen status.", error);
+}
+
+async function updateLastSeenVisibility(event) {
+  const toggle = event.currentTarget;
+  const { error } = await supabase.rpc("set_last_seen_visibility", {
+    show_status: toggle.checked,
+  });
+  if (error) {
+    toggle.checked = !toggle.checked;
+    setSettingsFeedback("#profileFeedback", error.message || "Couldn't update last-seen privacy.", true);
+    return;
+  }
+  setSettingsFeedback("#profileFeedback", toggle.checked ? "Last-seen status is visible to friends." : "Last-seen status is hidden.");
+}
+
 function updateCallPanel(kind, status, incoming = false) {
   const person = conversations.find((item) => item.id === activeChatId)?.otherUser;
+  const call = activeCall || incomingCall;
   $("#callTitle").textContent = kind === "video" ? "Video call" : "Voice call";
   $("#callStatus").textContent = status;
-  $("#callParticipantName").textContent = person?.display_name || "ChitChat member";
+  $("#callParticipantName").textContent = call?.isGroup
+    ? `${person?.display_name || "Group"} · ${call.participantIds?.size || 1} participants`
+    : person?.display_name || "ChitChat member";
   if (person) setAvatar($("#callAvatar"), person, "call-avatar");
   $("#incomingCallActions").hidden = !incoming;
   $("#activeCallActions").hidden = incoming;
@@ -1503,8 +1993,19 @@ function updateCallPanel(kind, status, incoming = false) {
   $("#callOverlay").hidden = false;
 }
 
+function startCallDuration() {
+  if (callStartedAt) return;
+  callStartedAt = Date.now();
+  const update = () => {
+    const seconds = Math.floor((Date.now() - callStartedAt) / 1000);
+    $("#callDuration").textContent = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+  };
+  update();
+  callDurationInterval = window.setInterval(update, 1000);
+}
+
 function createPeerConnection(call) {
-  const peer = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+  const peer = new RTCPeerConnection({ iceServers: call.iceServers || [{ urls: "stun:stun.l.google.com:19302" }] });
   call.peerConnection = peer;
   call.localStream.getTracks().forEach((track) => peer.addTrack(track, call.localStream));
   peer.onicecandidate = (event) => {
@@ -1538,6 +2039,7 @@ function createPeerConnection(call) {
     if (peer.connectionState === "connected") {
       window.clearTimeout(callTimeout);
       $("#callStatus").textContent = "Connected";
+      startCallDuration();
     } else if (peer.connectionState === "failed") {
       void finishCall(true);
       showChatFeedback("The call connection failed. Check your network and try again.");
@@ -1547,21 +2049,18 @@ function createPeerConnection(call) {
 }
 
 async function sendCallSignal(call, type, fields = {}) {
-  if (!call.channel) throw new Error("The conversation channel is no longer available.");
-  const result = await call.channel.send({
-    type: "broadcast",
-    event: "call-signal",
-    payload: {
+  if (!call.conversationId || !call.peerId) throw new Error("Call signaling recipient is unavailable.");
+  const { error } = await supabase.rpc("send_call_signal", {
+    target_conversation_id: call.conversationId,
+    target_user_id: call.peerId,
+    signal_payload: {
       type,
-      conversation_id: call.conversationId,
       call_id: call.id,
-      from_user_id: currentUser.id,
-      to_user_id: call.peerId,
       kind: call.kind,
       ...fields,
     },
   });
-  if (result.status !== "ok") throw new Error(`Call signaling failed (${result.status}).`);
+  if (error) throw error;
 }
 
 async function applyQueuedCallCandidates(call) {
@@ -1573,9 +2072,370 @@ async function applyQueuedCallCandidates(call) {
   }
 }
 
+async function loadGroupCallProfiles(conversationId) {
+  const { data, error } = await supabase.rpc("list_group_members", {
+    target_conversation_id: conversationId,
+  });
+  if (error) throw error;
+  return new Map((data || []).map((member) => [member.user_id, {
+    id: member.user_id,
+    display_name: member.display_name,
+    username: member.username,
+    avatar_path: member.avatar_path,
+    isAdmin: member.is_admin,
+  }]));
+}
+
+function createGroupPeerView(call, peerId, stream) {
+  const grid = $("#remoteCallGrid");
+  grid.hidden = false;
+  let tile = grid.querySelector(`[data-call-peer="${CSS.escape(peerId)}"]`);
+  if (!tile) {
+    tile = document.createElement("div");
+    tile.className = "remote-call-tile";
+    tile.dataset.callPeer = peerId;
+    const profile = call.memberProfiles.get(peerId);
+    const label = document.createElement("span");
+    label.className = "remote-call-name";
+    label.textContent = profile?.display_name || "Group member";
+    if (call.kind === "video") {
+      const video = document.createElement("video");
+      video.autoplay = true;
+      video.playsInline = true;
+      tile.append(video);
+    } else {
+      const audio = document.createElement("audio");
+      audio.autoplay = true;
+      audio.className = "group-call-audio";
+      tile.append(audio);
+    }
+    tile.append(label);
+    grid.append(tile);
+  }
+  const media = tile.querySelector("video, audio");
+  media.srcObject = stream;
+  void media.play().catch((error) => console.warn("Group-call media is waiting for playback permission.", error));
+  $("#callPlaceholder").hidden = true;
+}
+
+function updateGroupCallStatus(call, status = "Connected") {
+  if (activeCall !== call) return;
+  const connected = [...call.peerConnections.values()]
+    .filter((peer) => peer.peerConnection.connectionState === "connected").length;
+  if (connected) startCallDuration();
+  updateCallPanel(call.kind, `${status} · ${call.participantIds.size} participants${connected ? ` · ${connected} connected` : ""}`);
+}
+
+function createGroupPeerConnection(call, peerId, initiator) {
+  const existing = call.peerConnections.get(peerId);
+  if (existing) return existing;
+  const peerConnection = new RTCPeerConnection({ iceServers: call.iceServers || [{ urls: "stun:stun.l.google.com:19302" }] });
+  const peer = { peerConnection, remoteStream: new MediaStream(), initiator };
+  call.peerConnections.set(peerId, peer);
+  call.localStream.getTracks().forEach((track) => peerConnection.addTrack(track, call.localStream));
+  peerConnection.onicecandidate = (event) => {
+    if (event.candidate) {
+      void sendCallSignal({ ...call, peerId }, "candidate", { candidate: event.candidate.toJSON() })
+        .catch((error) => console.error("Could not send a group-call network candidate.", error));
+    }
+  };
+  peerConnection.ontrack = (event) => {
+    (event.streams[0]?.getTracks() || [event.track]).forEach((track) => {
+      if (!peer.remoteStream.getTracks().some((existingTrack) => existingTrack.id === track.id)) {
+        peer.remoteStream.addTrack(track);
+      }
+    });
+    createGroupPeerView(call, peerId, peer.remoteStream);
+  };
+  peerConnection.onconnectionstatechange = () => {
+    if (activeCall !== call) return;
+    if (peerConnection.connectionState === "failed") {
+      peerConnection.close();
+      call.peerConnections.delete(peerId);
+      call.participantIds.delete(peerId);
+      $("#remoteCallGrid").querySelector(`[data-call-peer="${CSS.escape(peerId)}"]`)?.remove();
+    }
+    updateGroupCallStatus(call);
+  };
+  return peer;
+}
+
+async function flushGroupCallCandidates(call, peerId, peer) {
+  const candidates = call.pendingCandidates.get(peerId) || [];
+  call.pendingCandidates.delete(peerId);
+  for (const candidate of candidates) {
+    await peer.peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+  }
+}
+
+async function createGroupPeerOffer(call, peerId) {
+  if (call.peerConnections.has(peerId) || !call.participantIds.has(peerId)) return;
+  const peer = createGroupPeerConnection(call, peerId, true);
+  const offer = await peer.peerConnection.createOffer();
+  await peer.peerConnection.setLocalDescription(offer);
+  await sendCallSignal({ ...call, peerId }, "offer", { description: peer.peerConnection.localDescription });
+}
+
+async function startGroupCall(kind, conversation) {
+  if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) {
+    showChatFeedback("Voice and video calls are not supported by this browser.");
+    return;
+  }
+  let memberProfiles;
+  try {
+    memberProfiles = await loadGroupCallProfiles(conversation.id);
+  } catch (error) {
+    showChatFeedback(error.message || "Couldn't load group members for the call.");
+    return;
+  }
+  const invitees = [...memberProfiles.keys()].filter((id) => id !== currentUser.id);
+  if (!invitees.length) {
+    showChatFeedback("Add someone to the group before starting a call.");
+    return;
+  }
+  const call = {
+    id: crypto.randomUUID(),
+    kind,
+    isGroup: true,
+    conversationId: conversation.id,
+    hostId: currentUser.id,
+    peerId: null,
+    initiator: true,
+    participantIds: new Set([currentUser.id]),
+    inviteeIds: new Set(invitees),
+    memberProfiles,
+    peerConnections: new Map(),
+    pendingCandidates: new Map(),
+    localStream: null,
+  };
+  activeCall = call;
+  $("#callPlaceholder").hidden = false;
+  $("#remoteCallGrid").replaceChildren();
+  $("#remoteCallGrid").hidden = true;
+  $("#localCallVideo").hidden = true;
+  updateCallPanel(kind, "Starting group call…");
+  try {
+    call.iceServers = await getCallIceServers();
+    call.localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" });
+    if (activeCall !== call) {
+      call.localStream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    if (kind === "video") {
+      $("#localCallVideo").srcObject = call.localStream;
+      $("#localCallVideo").hidden = false;
+      void $("#localCallVideo").play().catch((error) => console.warn("Local video is waiting for playback permission.", error));
+    }
+    const results = await Promise.allSettled(invitees.map((peerId) => (
+      sendCallSignal({ ...call, peerId }, "invite")
+    )));
+    const failures = results.filter((result) => result.status === "rejected");
+    failures.forEach((result) => console.error("Could not invite a group-call participant.", result.reason));
+    if (failures.length === invitees.length) throw failures[0].reason;
+    updateGroupCallStatus(call, "Calling group members");
+    callTimeout = window.setTimeout(() => {
+      if (activeCall !== call || call.participantIds.size > 1) return;
+      void finishCall(true, "cancel");
+      showChatFeedback("No one answered the group call.", false);
+    }, 35000);
+  } catch (error) {
+    console.error("Could not start the group call.", error);
+    if (activeCall === call) await finishCall(false);
+    showChatFeedback(error.message || "Couldn't start the group call. Check microphone and camera permissions.");
+  }
+}
+
+async function acceptGroupCall(request) {
+  let memberProfiles;
+  try {
+    memberProfiles = await loadGroupCallProfiles(request.conversationId);
+  } catch (error) {
+    showChatFeedback(error.message || "Couldn't load group members for the call.");
+    await finishCall(true, "reject");
+    return;
+  }
+  if (!memberProfiles.has(request.hostId)) {
+    showChatFeedback("The caller is no longer a member of this group.");
+    await finishCall(true, "reject");
+    return;
+  }
+  const call = {
+    ...request,
+    initiator: false,
+    memberProfiles,
+    participantIds: new Set([currentUser.id, request.hostId]),
+    peerConnections: new Map(),
+    pendingCandidates: new Map(),
+    localStream: null,
+  };
+  incomingCall = null;
+  activeCall = call;
+  updateCallPanel(call.kind, "Joining group call…");
+  $("#callPlaceholder").hidden = false;
+  try {
+    call.iceServers = await getCallIceServers();
+    call.localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: call.kind === "video" });
+    if (activeCall !== call) {
+      call.localStream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    if (call.kind === "video") {
+      $("#localCallVideo").srcObject = call.localStream;
+      $("#localCallVideo").hidden = false;
+      void $("#localCallVideo").play().catch((error) => console.warn("Local video is waiting for playback permission.", error));
+    }
+    await sendCallSignal({ ...call, peerId: call.hostId }, "accept");
+    updateGroupCallStatus(call, "Waiting for members");
+  } catch (error) {
+    console.error("Could not join the group call.", error);
+    if (activeCall === call) await finishCall(true, "reject");
+    showChatFeedback(error.message || "Couldn't join the group call. Check microphone and camera permissions.");
+  }
+}
+
+async function handleGroupCallSignal(payload) {
+  if (
+    !payload
+    || !currentUser
+    || payload.to_user_id !== currentUser.id
+    || !payload.call_id
+    || !payload.conversation_id
+  ) return;
+  const conversation = conversations.find((item) => item.id === payload.conversation_id);
+  if (!conversation?.isGroup) return;
+  if (
+    incomingCall?.isGroup
+    && incomingCall.id === payload.call_id
+    && incomingCall.conversationId === payload.conversation_id
+    && incomingCall.hostId === payload.from_user_id
+    && ["cancel", "hangup"].includes(payload.type)
+  ) {
+    await finishCall(false);
+    showChatFeedback("The group call ended.", false);
+    return;
+  }
+  if (payload.type === "invite") {
+    if (!["voice", "video"].includes(payload.kind) || activeCall || incomingCall) return;
+    const memberProfiles = await loadGroupCallProfiles(conversation.id);
+    if (!memberProfiles.has(payload.from_user_id)) return;
+    incomingCall = {
+      id: payload.call_id,
+      kind: payload.kind,
+      isGroup: true,
+      conversationId: conversation.id,
+      hostId: payload.from_user_id,
+      peerId: payload.from_user_id,
+      participantIds: new Set([payload.from_user_id]),
+      memberProfiles,
+    };
+    const inviter = memberProfiles.get(payload.from_user_id);
+    updateCallPanel(payload.kind, `Incoming group call · ${inviter?.display_name || "Group member"} is calling`, true);
+    notifyIncomingCall(incomingCall, {
+      display_name: `${conversation.otherUser.display_name} (${inviter?.display_name || "Group member"})`,
+    });
+    return;
+  }
+  const call = activeCall?.isGroup && activeCall.id === payload.call_id
+    ? activeCall
+    : null;
+  if (!call || call.conversationId !== payload.conversation_id) return;
+  const senderId = payload.from_user_id;
+  if (!call.memberProfiles.has(senderId)) return;
+
+  if (payload.type === "accept" && call.initiator && currentUser.id === call.hostId) {
+    if (call.participantIds.size >= 8) {
+      await sendCallSignal({ ...call, peerId: senderId }, "busy");
+      return;
+    }
+    call.participantIds.add(senderId);
+    const roster = [...call.participantIds];
+    await sendCallSignal({ ...call, peerId: senderId }, "roster", { participant_ids: roster });
+    await Promise.all([...call.participantIds]
+      .filter((peerId) => peerId !== currentUser.id && peerId !== senderId)
+      .map((peerId) => sendCallSignal({ ...call, peerId }, "join", { participant_id: senderId })));
+    if (currentUser.id.localeCompare(senderId) < 0) await createGroupPeerOffer(call, senderId);
+    updateGroupCallStatus(call, "Group call");
+    return;
+  }
+  if (payload.type === "roster" && senderId === call.hostId && Array.isArray(payload.participant_ids)) {
+    const participantIds = payload.participant_ids.filter((id) => call.memberProfiles.has(id));
+    participantIds.push(currentUser.id);
+    call.participantIds = new Set(participantIds);
+    for (const peerId of call.participantIds) {
+      if (peerId !== currentUser.id && currentUser.id.localeCompare(peerId) < 0) {
+        await createGroupPeerOffer(call, peerId);
+      }
+    }
+    updateGroupCallStatus(call, "Group call");
+    return;
+  }
+  if (payload.type === "join" && call.participantIds.has(senderId) && call.memberProfiles.has(payload.participant_id)) {
+    const participantId = payload.participant_id;
+    if (call.participantIds.size < 8) call.participantIds.add(participantId);
+    if (currentUser.id.localeCompare(participantId) < 0) await createGroupPeerOffer(call, participantId);
+    updateGroupCallStatus(call, "Group call");
+    return;
+  }
+  if (payload.type === "offer" && call.participantIds.has(senderId) && payload.description) {
+    const peer = createGroupPeerConnection(call, senderId, false);
+    await peer.peerConnection.setRemoteDescription(new RTCSessionDescription(payload.description));
+    await flushGroupCallCandidates(call, senderId, peer);
+    const answer = await peer.peerConnection.createAnswer();
+    await peer.peerConnection.setLocalDescription(answer);
+    await sendCallSignal({ ...call, peerId: senderId }, "answer", { description: peer.peerConnection.localDescription });
+    updateGroupCallStatus(call, "Connecting");
+    return;
+  }
+  if (payload.type === "answer" && call.peerConnections.has(senderId) && payload.description) {
+    const peer = call.peerConnections.get(senderId);
+    if (peer.initiator) {
+      await peer.peerConnection.setRemoteDescription(new RTCSessionDescription(payload.description));
+      await flushGroupCallCandidates(call, senderId, peer);
+      updateGroupCallStatus(call, "Connecting");
+    }
+    return;
+  }
+  if (payload.type === "candidate" && payload.candidate) {
+    const peer = call.peerConnections.get(senderId);
+    if (peer?.peerConnection.remoteDescription) {
+      await peer.peerConnection.addIceCandidate(new RTCIceCandidate(payload.candidate));
+    } else {
+      const candidates = call.pendingCandidates.get(senderId) || [];
+      if (candidates.length < 64) candidates.push(payload.candidate);
+      call.pendingCandidates.set(senderId, candidates);
+    }
+    return;
+  }
+  if (payload.type === "reject" || payload.type === "busy") {
+    if (call.initiator) {
+      updateGroupCallStatus(call, `${call.memberProfiles.get(senderId)?.display_name || "A member"} ${payload.type === "busy" ? "is busy" : "declined"}`);
+    } else if (senderId === call.hostId && payload.type === "busy") {
+      await finishCall(false);
+      showChatFeedback("This group call has reached its 8-person limit.", false);
+    }
+    return;
+  }
+  if (payload.type === "leave" || (payload.type === "hangup" && senderId !== call.hostId)) {
+    call.peerConnections.get(senderId)?.peerConnection.close();
+    call.peerConnections.delete(senderId);
+    call.participantIds.delete(senderId);
+    call.pendingCandidates.delete(senderId);
+    $("#remoteCallGrid").querySelector(`[data-call-peer="${CSS.escape(senderId)}"]`)?.remove();
+    updateGroupCallStatus(call, "Group call");
+    return;
+  }
+  if (["hangup", "cancel"].includes(payload.type) && senderId === call.hostId) {
+    await finishCall(false);
+  }
+}
+
 async function handleCallSignal(payload) {
   if (!currentUser) return;
   const activeConversation = conversations.find((item) => item.id === activeChatId);
+  if (activeConversation?.isGroup || activeCall?.isGroup || incomingCall?.isGroup) {
+    await handleGroupCallSignal(payload);
+    return;
+  }
   if (activeConversation?.isGroup) return;
   const otherUser = activeConversation?.otherUser;
   if (
@@ -1646,10 +2506,46 @@ async function handleCallSignal(payload) {
   }
 }
 
+async function handleInboxCallSignal(payload) {
+  if (!payload || payload.to_user_id !== currentUser.id || !payload.conversation_id) return;
+  let conversation = conversations.find((item) => item.id === payload.conversation_id);
+  if (!conversation && ["offer", "invite"].includes(payload.type)) {
+    await loadConversations();
+    conversation = conversations.find((item) => item.id === payload.conversation_id);
+  }
+  if (!conversation) return;
+  const activeRequest = activeCall || incomingCall;
+  if (
+    activeRequest
+    && (activeRequest.id !== payload.call_id || activeRequest.conversationId !== payload.conversation_id)
+    && ["offer", "invite"].includes(payload.type)
+  ) {
+    await sendCallSignal({
+      id: payload.call_id,
+      kind: payload.kind,
+      conversationId: payload.conversation_id,
+      peerId: payload.from_user_id,
+    }, "busy");
+    return;
+  }
+  if (
+    ["offer", "invite"].includes(payload.type)
+    && !activeRequest
+    && activeChatId !== payload.conversation_id
+  ) await openConversation(payload.conversation_id);
+  if (conversation.isGroup || activeCall?.isGroup || incomingCall?.isGroup) {
+    await handleGroupCallSignal(payload);
+    return;
+  }
+  if (activeChatId !== payload.conversation_id) return;
+  await handleCallSignal(payload);
+}
+
 async function startCall(kind) {
   if (!activeChatId || conversationChannel?.state !== "joined" || activeCall || incomingCall) return;
-  if (conversations.find((item) => item.id === activeChatId)?.isGroup) {
-    showChatFeedback("Voice and video calls are currently available in direct chats only.");
+  const conversation = conversations.find((item) => item.id === activeChatId);
+  if (conversation?.isGroup) {
+    await startGroupCall(kind, conversation);
     return;
   }
   if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) {
@@ -1674,6 +2570,7 @@ async function startCall(kind) {
   $("#remoteCallVideo").hidden = true;
   $("#localCallVideo").hidden = true;
   try {
+    call.iceServers = await getCallIceServers();
     call.localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" });
     if (activeCall !== call) {
       call.localStream.getTracks().forEach((track) => track.stop());
@@ -1713,6 +2610,10 @@ async function acceptIncomingCall() {
     await finishCall(true, "reject");
     return;
   }
+  if (request.isGroup) {
+    await acceptGroupCall(request);
+    return;
+  }
   incomingCall = null;
   const call = {
     ...request,
@@ -1724,6 +2625,7 @@ async function acceptIncomingCall() {
   updateCallPanel(call.kind, "Waiting for microphone and camera permission");
   $("#callPlaceholder").hidden = false;
   try {
+    call.iceServers = await getCallIceServers();
     call.localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: call.kind === "video" });
     if (activeCall !== call) {
       call.localStream.getTracks().forEach((track) => track.stop());
@@ -1753,25 +2655,41 @@ async function finishCall(sendSignal = false, signalType = "hangup") {
   const call = activeCall || incomingCall;
   window.clearTimeout(callTimeout);
   callTimeout = null;
+  window.clearInterval(callDurationInterval);
+  callDurationInterval = null;
+  callStartedAt = null;
   activeCall = null;
   incomingCall = null;
   if (call) earlyCallCandidates.delete(call.id);
+  if (call?.isGroup && signalType === "hangup" && !call.initiator) signalType = "leave";
   if (sendSignal && call) {
-    try {
-      await sendCallSignal(call, signalType);
-    } catch (error) {
-      console.error("Could not notify the other person that the call ended.", error);
-    }
+    const recipients = call.isGroup
+      ? [...new Set([...(call.participantIds || []), ...(call.inviteeIds || [])])].filter((userId) => userId !== currentUser.id)
+      : [call.peerId].filter(Boolean);
+    const results = await Promise.allSettled(recipients.map((peerId) => (
+      sendCallSignal({ ...call, peerId }, signalType)
+    )));
+    results.filter((result) => result.status === "rejected").forEach((result) => {
+      console.error("Could not notify a participant that the call ended.", result.reason);
+    });
   }
   if (call?.peerConnection) {
     call.peerConnection.ontrack = null;
     call.peerConnection.onicecandidate = null;
     call.peerConnection.close();
   }
+  call?.peerConnections?.forEach((peer) => {
+    peer.peerConnection.ontrack = null;
+    peer.peerConnection.onicecandidate = null;
+    peer.peerConnection.close();
+  });
   call?.localStream?.getTracks().forEach((track) => track.stop());
   $("#localCallVideo").srcObject = null;
   $("#remoteCallVideo").srcObject = null;
   $("#remoteCallAudio").srcObject = null;
+  $("#remoteCallGrid").replaceChildren();
+  $("#remoteCallGrid").hidden = true;
+  $("#callDuration").textContent = "";
   $("#remoteCallVideo").hidden = true;
   $("#localCallVideo").hidden = true;
   $("#callPlaceholder").hidden = false;
@@ -1852,12 +2770,6 @@ async function connectRealtime(conversationId, openSequence) {
       activeConversation.otherLastReadAt = payload.last_read_at;
       renderMessages();
     })
-    .on("broadcast", { event: "call-signal" }, ({ payload }) => {
-      void handleCallSignal(payload).catch((error) => {
-        console.error("Could not process call signaling.", error);
-        showChatFeedback("A call could not be connected. Please try again.");
-      });
-    })
     .on("presence", { event: "sync" }, updatePresence)
     .subscribe(async (status) => {
       if (status === "SUBSCRIBED") {
@@ -1897,11 +2809,28 @@ async function connectInboxRealtime() {
       schema: "public",
       table: "messages",
     }, (payload) => {
-      notifyIncomingMessage(payload.new);
       void loadConversations().catch((error) => console.error("Could not refresh the inbox.", error));
+      if (payload.new.sender_id !== currentUser.id) {
+        void markConversationDelivered(payload.new.conversation_id);
+      }
       if (payload.new.conversation_id === activeChatId && payload.new.sender_id !== currentUser.id) {
         void markConversationRead(activeChatId);
       }
+    })
+    .on("postgres_changes", {
+      event: "INSERT",
+      schema: "public",
+      table: "notifications",
+      filter: `recipient_id=eq.${currentUser.id}`,
+    }, (payload) => {
+      const notification = payload.new;
+      notifications = [notification, ...notifications.filter((item) => item.id !== notification.id)].slice(0, 50);
+      renderNotifications();
+      notifyIncomingMessage({
+        conversation_id: notification.conversation_id,
+        sender_id: notification.actor_id,
+        body: notification.body,
+      });
     })
     .on("postgres_changes", {
       event: "*",
@@ -1920,6 +2849,12 @@ async function connectInboxRealtime() {
     }, () => {
       void loadFriendRequests().catch((error) => console.error("Could not refresh friend requests.", error));
       void loadConversations().catch((error) => console.error("Could not refresh conversations.", error));
+    })
+    .on("broadcast", { event: "call-signal" }, ({ payload }) => {
+      void handleInboxCallSignal(payload).catch((error) => {
+        console.error("Could not process an incoming call signal.", error);
+        showChatFeedback(error.message || "An incoming call could not be connected.");
+      });
     })
     .subscribe((status) => {
       if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
@@ -1954,8 +2889,13 @@ async function openConversation(conversationId) {
     previousConversation.otherUser.online = false;
   }
   activeChatId = conversationId;
+  messageSearchSequence += 1;
+  window.clearTimeout(messageSearchTimeout);
+  messageSearchResults = [];
   $("#messageSearchInput").value = "";
   $("#messageSearchCount").textContent = "";
+  $("#messageSearchResults").replaceChildren();
+  $("#messageSearchResults").hidden = true;
   $("#messageSearchButton").disabled = false;
   $("#conversationOptionsButton").disabled = false;
   activeMessages = [];
@@ -1984,10 +2924,10 @@ async function openConversation(conversationId) {
   $("#sendMessageButton").disabled = false;
   $("#attachmentButton").disabled = false;
   $("#emojiButton").disabled = false;
-  $("#voiceCallButton").disabled = conversation.isGroup;
-  $("#videoCallButton").disabled = conversation.isGroup;
-  $("#voiceCallButton").title = conversation.isGroup ? "Calls are available in direct chats" : "Voice call";
-  $("#videoCallButton").title = conversation.isGroup ? "Calls are available in direct chats" : "Video call";
+  $("#voiceCallButton").disabled = false;
+  $("#videoCallButton").disabled = false;
+  $("#voiceCallButton").title = conversation.isGroup ? "Start a group voice call (up to 8 participants)" : "Voice call";
+  $("#videoCallButton").title = conversation.isGroup ? "Start a group video call (up to 8 participants)" : "Video call";
   $("#typingRow").hidden = true;
   renderMessages();
   renderChatList();
@@ -2019,7 +2959,7 @@ async function openConversation(conversationId) {
 }
 
 async function loadOlderMessages() {
-  if (!activeChatId || !hasOlderMessages || loadingOlderMessages || !activeMessages.length) return;
+  if (!activeChatId || !hasOlderMessages || loadingOlderMessages || !activeMessages.length) return false;
   const conversationId = activeChatId;
   const firstMessage = activeMessages[0];
   const previousHeight = messageArea.scrollHeight;
@@ -2047,9 +2987,11 @@ async function loadOlderMessages() {
     requestAnimationFrame(() => {
       messageArea.scrollTop += messageArea.scrollHeight - previousHeight;
     });
+    return true;
   } catch (error) {
     console.error("Could not load earlier messages.", error);
     if (activeChatId === conversationId) showChatFeedback(error.message || "Couldn't load earlier messages.");
+    return false;
   } finally {
     loadingOlderMessages = false;
     $("#loadOlderButton").disabled = false;
@@ -2076,10 +3018,8 @@ async function sendMessage(text, file = pendingAttachment) {
       const extension = file.name.split(".").pop().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
       const fileId = crypto.randomUUID();
       uploadedPath = `${conversationId}/${currentUser.id}/${fileId}${extension ? `.${extension}` : ""}`;
-      const { error: uploadError } = await supabase.storage
-        .from("chat-attachments")
-        .upload(uploadedPath, file, { contentType: file.type, upsert: false });
-      if (uploadError) throw uploadError;
+      showUploadProgress();
+      await uploadStorageObject("chat-attachments", uploadedPath, file, updateUploadProgress);
       attachment = {
         attachment_path: uploadedPath,
         attachment_name: file.name.slice(0, 255),
@@ -2125,6 +3065,7 @@ async function sendMessage(text, file = pendingAttachment) {
       showChatFeedback(error.message || "Couldn't send your message. Please try again.");
     }
   } finally {
+    hideUploadProgress();
     button.disabled = !activeChatId;
   }
 }
@@ -2266,6 +3207,11 @@ async function startApp(user, accessToken) {
     bio: profile.bio || "",
     avatar_path: profile.avatar_path,
   };
+  void updateMyPresence();
+  window.clearInterval(presenceHeartbeat);
+  presenceHeartbeat = window.setInterval(() => {
+    if (document.visibilityState === "visible") void updateMyPresence();
+  }, 60_000);
   authScreen.hidden = true;
   appShell.hidden = false;
   if (accessToken) await supabase.realtime.setAuth(accessToken);
@@ -2285,7 +3231,7 @@ async function startApp(user, accessToken) {
   try {
     await connectInboxRealtime();
     await loadBlockedUsers();
-    await Promise.all([loadConversations(), loadFriendRequests()]);
+    await Promise.all([loadConversations(), loadFriendRequests(), loadNotifications()]);
     const initialConversation = conversations.find((conversation) => !conversation.isArchived);
     if (initialConversation) await openConversation(initialConversation.id);
     else renderEmptyConversation();
@@ -2297,14 +3243,18 @@ async function startApp(user, accessToken) {
 async function handleLogout() {
   $("#logoutButton").disabled = true;
   try {
+    await updateMyPresence();
     const { error } = await supabase.auth.signOut();
     if (error) throw error;
     await disconnectRealtime();
     currentUser = null;
+    $("#notificationsModal").hidden = true;
+    $("#adminReportsModal").hidden = true;
     conversations = [];
     friendRequests = [];
     blockedUsers = [];
     blockedContacts = [];
+    notifications = [];
     activeChatId = null;
     renderChatList();
     showAuth("login");
@@ -2320,6 +3270,8 @@ async function handleLogout() {
 async function disconnectRealtime() {
   if (realtimeDisconnectPromise) return realtimeDisconnectPromise;
   window.clearTimeout(typingTimeout);
+  window.clearInterval(presenceHeartbeat);
+  presenceHeartbeat = null;
   conversationOpenSequence += 1;
   if (activeCall || incomingCall) void finishCall(false);
   const channels = [conversationChannel, inboxChannel].filter(Boolean);
@@ -2431,6 +3383,10 @@ $("#composeButton").addEventListener("click", () => {
 });
 $("#settingsButton").addEventListener("click", openProfileSettings);
 $("#accountAvatar").addEventListener("click", openProfileSettings);
+$("#notificationsButton").addEventListener("click", openNotifications);
+$("#closeNotificationsButton").addEventListener("click", closeNotifications);
+$("#notificationsBackdrop").addEventListener("click", closeNotifications);
+$("#markNotificationsReadButton").addEventListener("click", () => { void markNotificationsRead(); });
 $("#createGroupButton").addEventListener("click", openGroupCreator);
 $("#closeGroupButton").addEventListener("click", closeGroupCreator);
 $("#groupBackdrop").addEventListener("click", closeGroupCreator);
@@ -2439,6 +3395,10 @@ $("#closeGroupManageButton").addEventListener("click", closeGroupManager);
 $("#groupManageBackdrop").addEventListener("click", closeGroupManager);
 $("#groupRenameForm").addEventListener("submit", (event) => { void renameGroup(event); });
 $("#addGroupMembersForm").addEventListener("submit", (event) => { void addGroupMembers(event); });
+$("#groupAvatarInput").addEventListener("change", (event) => { void handleGroupAvatarChange(event); });
+$("#openReportDashboardButton").addEventListener("click", () => { void openReportDashboard(); });
+$("#closeAdminReportsButton").addEventListener("click", closeReportDashboard);
+$("#adminReportsBackdrop").addEventListener("click", closeReportDashboard);
 $("#closeSettingsButton").addEventListener("click", closeProfileSettings);
 $("#settingsBackdrop").addEventListener("click", closeProfileSettings);
 $("#profileForm").addEventListener("submit", (event) => { void saveProfile(event); });
@@ -2446,6 +3406,7 @@ $("#copyUsernameButton").addEventListener("click", () => { void copyUsername(); 
 $("#avatarInput").addEventListener("change", handleAvatarSelection);
 $("#changePasswordForm").addEventListener("submit", (event) => { void changePassword(event); });
 $("#darkModeToggle").addEventListener("change", (event) => { setDarkMode(event.currentTarget.checked); });
+$("#lastSeenToggle").addEventListener("change", (event) => { void updateLastSeenVisibility(event); });
 $("#browserNotificationsToggle").addEventListener("change", (event) => { void updateBrowserNotifications(event); });
 $("#messageSoundToggle").addEventListener("change", (event) => {
   localStorage.setItem(`chitchat-message-sound:${currentUser.id}`, event.currentTarget.checked ? "enabled" : "disabled");
@@ -2454,13 +3415,29 @@ $("#messageSearchButton").addEventListener("click", () => {
   const input = $("#messageSearchInput");
   input.hidden = !input.hidden;
   if (input.hidden) {
+    messageSearchSequence += 1;
+    window.clearTimeout(messageSearchTimeout);
     input.value = "";
+    messageSearchResults = [];
     applyMessageSearch();
   } else {
     input.focus();
   }
 });
-$("#messageSearchInput").addEventListener("input", applyMessageSearch);
+$("#messageSearchInput").addEventListener("input", (event) => {
+  const query = event.currentTarget.value.trim();
+  window.clearTimeout(messageSearchTimeout);
+  if (query.length < 2) {
+    messageSearchSequence += 1;
+    messageSearchResults = [];
+    applyMessageSearch();
+    return;
+  }
+  $("#messageSearchCount").textContent = "Searching…";
+  messageSearchTimeout = window.setTimeout(() => {
+    void searchFullHistory(query);
+  }, 250);
+});
 $("#conversationOptionsButton").addEventListener("click", () => { void manageConversationOptions(); });
 $("#forgotPasswordButton").addEventListener("click", () => { void handleForgotPassword(); });
 $("#recoveryBackButton").addEventListener("click", () => { showAuth("login"); });
@@ -2503,7 +3480,21 @@ $("#passwordToggle").addEventListener("click", () => {
   $("#passwordToggle").textContent = visible ? "Hide" : "Show";
 });
 $("#authForm").addEventListener("submit", (event) => { void handleAuthSubmit(event); });
+document.addEventListener("visibilitychange", () => {
+  if (currentUser) void updateMyPresence();
+});
+window.addEventListener("pagehide", () => {
+  if (currentUser) void updateMyPresence();
+});
 document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("#notificationsModal").hidden) {
+    closeNotifications();
+    return;
+  }
+  if (event.key === "Escape" && !$("#adminReportsModal").hidden) {
+    closeReportDashboard();
+    return;
+  }
   if (event.key === "Escape" && !$("#settingsModal").hidden) {
     closeProfileSettings();
     return;

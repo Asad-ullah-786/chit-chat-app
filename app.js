@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { filterConversations } from "./conversation-filters.mjs";
 
 const config = import.meta.env;
 const supabaseUrl = config.VITE_SUPABASE_URL;
@@ -38,6 +39,7 @@ let callDurationInterval = null;
 let callStartedAt = null;
 let presenceHeartbeat = null;
 let showingArchived = false;
+let chatFilter = "all";
 let hasOlderMessages = false;
 let loadingOlderMessages = false;
 let managingGroupId = null;
@@ -922,17 +924,33 @@ async function loadFriendRequests() {
 }
 
 function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
-  const existing = conversations.filter((conversation) => {
-    const preview = `${conversation.otherUser.display_name} ${conversation.otherUser.username || ""} ${conversation.lastMessage}`.toLowerCase();
-    return conversation.isArchived === showingArchived && (!filter || preview.includes(filter));
+  const existing = filterConversations(conversations, {
+    archived: showingArchived,
+    category: chatFilter,
+    query: filter,
   });
-  const results = !showingArchived && filter.length >= 2
+  const results = !showingArchived && chatFilter === "all" && filter.length >= 2
     ? searchResults.filter((profile) => !conversations.some((conversation) => conversation.otherUser.id === profile.id))
     : [];
+  const visibleFriendRequests = friendRequests.length > 0 && !showingArchived && chatFilter === "all";
   const unreadTotal = conversations
     .filter((conversation) => !conversation.isArchived)
     .reduce((total, conversation) => total + conversation.unread, 0);
   const archivedCount = conversations.filter((conversation) => conversation.isArchived).length;
+  const folderConversations = conversations.filter((conversation) => conversation.isArchived === showingArchived);
+  const filterCounts = {
+    all: folderConversations.length,
+    unread: folderConversations.filter((conversation) => conversation.unread > 0).length,
+    groups: folderConversations.filter((conversation) => conversation.isGroup).length,
+    pinned: folderConversations.filter((conversation) => conversation.isPinned).length,
+  };
+  document.querySelectorAll("[data-chat-filter]").forEach((button) => {
+    const category = button.dataset.chatFilter;
+    const selected = category === chatFilter;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+    button.querySelector(".chat-filter-count").textContent = filterCounts[category];
+  });
   $("#inboxCount").textContent = unreadTotal;
   $("#inboxCount").hidden = showingArchived || unreadTotal === 0;
   $("#markReadButton").hidden = showingArchived || unreadTotal === 0;
@@ -944,7 +962,7 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
   $(".section-heading h1").childNodes[0].textContent = showingArchived ? "Archived " : "Inbox ";
   chatList.innerHTML = "";
 
-  if (friendRequests.length && !showingArchived) {
+  if (visibleFriendRequests) {
     const heading = document.createElement("div");
     heading.className = "list-section-heading";
     heading.innerHTML = `<span>Friend requests</span><span class="request-count">${friendRequests.length}</span>`;
@@ -1002,6 +1020,7 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
       <summary aria-label="Conversation options for ${escapeHtml(user.display_name)}" title="Conversation options">•••</summary>
       <div class="chat-row-menu-items">
         <button type="button" data-conversation-action="isPinned">${conversation.isPinned ? "Unpin chat" : "Pin chat"}</button>
+        ${conversation.lastMessageAt && conversation.unread === 0 ? '<button type="button" data-conversation-action="markUnread">Mark as unread</button>' : ""}
         <button type="button" data-conversation-action="isArchived">${conversation.isArchived ? "Move to inbox" : "Archive chat"}</button>
         <button type="button" data-conversation-action="isMuted">${conversation.isMuted ? "Unmute chat" : "Mute notifications"}</button>
         ${conversation.isGroup ? '<button type="button" data-conversation-action="manageGroup">Manage group</button><button type="button" data-conversation-action="leaveGroup">Leave group</button>' : ""}
@@ -1015,7 +1034,10 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
         void openGroupManager(conversation);
         return;
       }
-      void updateConversationPreference(conversation, actionButton.dataset.conversationAction);
+      void updateConversationPreference(conversation, actionButton.dataset.conversationAction).catch((error) => {
+        console.error("Could not update this conversation.", error);
+        showPeopleFeedback(error.message || "Couldn't update this conversation.", true);
+      });
     });
     shell.append(button, menu);
     chatList.appendChild(shell);
@@ -1049,17 +1071,47 @@ function renderChatList(filter = $("#chatSearch").value.trim().toLowerCase()) {
     chatList.appendChild(button);
   });
 
-  if (!existing.length && !results.length && (!friendRequests.length || showingArchived)) {
+  if (!existing.length && !results.length && !visibleFriendRequests) {
     const message = filter
-      ? "No people or chats found. Try their @username or display name."
+      ? showingArchived
+        ? "No archived conversations match your search."
+        : chatFilter === "all"
+          ? "No people or chats found. Try their @username or display name."
+          : `No ${chatFilter} conversations match your search.`
       : showingArchived
         ? "No archived conversations. Use a conversation menu to archive a chat."
-      : "No conversations yet. Choose Add people to find someone.";
+        : chatFilter === "unread"
+          ? "No unread conversations. You’re all caught up."
+          : chatFilter === "groups"
+            ? "No group conversations yet. Create a group to get started."
+            : chatFilter === "pinned"
+              ? "No pinned conversations. Pin a chat from its options menu."
+              : "No conversations yet. Choose Add people to find someone.";
     chatList.innerHTML = `<div class="empty-search">${escapeHtml(message)}</div>`;
   }
 }
 
 async function updateConversationPreference(conversation, preference) {
+  if (preference === "markUnread") {
+    const { error } = await supabase
+      .from("conversation_participants")
+      .update({ is_manually_unread: true })
+      .eq("conversation_id", conversation.id)
+      .eq("user_id", currentUser.id);
+    if (error) {
+      showPeopleFeedback(error.message || "Couldn't mark this conversation as unread.", true);
+      return;
+    }
+    try {
+      await loadConversations();
+    } catch (loadError) {
+      console.error("Conversation marked unread, but the inbox could not be refreshed.", loadError);
+      showPeopleFeedback("Conversation marked unread, but the inbox could not be refreshed.", true);
+      return;
+    }
+    showPeopleFeedback(`"${conversation.otherUser.display_name}" marked as unread.`);
+    return;
+  }
   if (preference === "leaveGroup" && conversation.isGroup) {
     if (!window.confirm(`Leave "${conversation.otherUser.display_name}"?`)) return;
     const { error } = await supabase.rpc("leave_group_conversation", {
@@ -2018,7 +2070,7 @@ async function markConversationRead(conversationId) {
   const lastReadAt = new Date().toISOString();
   const { error } = await supabase
     .from("conversation_participants")
-    .update({ last_read_at: lastReadAt })
+    .update({ last_read_at: lastReadAt, is_manually_unread: false })
     .eq("conversation_id", conversationId)
     .eq("user_id", currentUser.id);
   if (error) {
@@ -3540,7 +3592,15 @@ $("#chatSearch").addEventListener("input", (event) => {
     void searchProfiles(query);
   }, 250);
 });
+$("#chatFilters").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-chat-filter]");
+  if (!button) return;
+  chatFilter = button.dataset.chatFilter;
+  renderChatList();
+});
 $("#composeButton").addEventListener("click", () => {
+  chatFilter = "all";
+  renderChatList();
   $("#chatSearch").focus();
   if (window.matchMedia("(max-width: 650px)").matches) {
     $("#chatSearch").scrollIntoView({ behavior: "smooth", block: "center" });
@@ -3620,6 +3680,7 @@ $("#navInbox").addEventListener("click", () => {
 });
 $("#navPeople").addEventListener("click", () => {
   showingArchived = false;
+  chatFilter = "all";
   renderChatList();
   $("#chatSearch").focus();
 });

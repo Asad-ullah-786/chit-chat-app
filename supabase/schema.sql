@@ -85,6 +85,7 @@ create table if not exists public.conversation_participants (
   conversation_id uuid not null references public.conversations (id) on delete cascade,
   user_id uuid not null references public.profiles (id) on delete cascade,
   last_read_at timestamptz not null default now(),
+  is_manually_unread boolean not null default false,
   is_pinned boolean not null default false,
   is_archived boolean not null default false,
   is_muted boolean not null default false,
@@ -92,6 +93,7 @@ create table if not exists public.conversation_participants (
   primary key (conversation_id, user_id)
 );
 alter table public.conversation_participants
+  add column if not exists is_manually_unread boolean not null default false,
   add column if not exists is_pinned boolean not null default false,
   add column if not exists is_archived boolean not null default false,
   add column if not exists is_muted boolean not null default false,
@@ -758,7 +760,7 @@ as $$
     case when c.is_group then null else other_profile.avatar_path end,
     latest.body,
     latest.created_at,
-    coalesce(unread.count, 0),
+    greatest(coalesce(unread.count, 0), case when mine.is_manually_unread then 1 else 0 end),
     mine.is_pinned,
     mine.is_archived,
     mine.is_muted,
@@ -801,7 +803,7 @@ grant select on public.profiles, public.conversations, public.conversation_parti
 revoke all on table public.friend_requests from public, anon, authenticated;
 grant select on public.friend_requests to authenticated;
 grant update (display_name, username, avatar_path, bio) on public.profiles to authenticated;
-grant update (last_read_at, is_pinned, is_archived, is_muted) on public.conversation_participants to authenticated;
+grant update (last_read_at, is_manually_unread, is_pinned, is_archived, is_muted) on public.conversation_participants to authenticated;
 grant insert (conversation_id, sender_id, body, reply_to, attachment_path, attachment_name, attachment_mime, attachment_size, forwarded_from)
   on public.messages to authenticated;
 grant update (body, edited_at) on public.messages to authenticated;
@@ -1536,7 +1538,7 @@ as $$
     case when c.is_group then c.group_avatar_path else other_profile.avatar_path end,
     latest.body,
     latest.created_at,
-    coalesce(unread.count, 0),
+    greatest(coalesce(unread.count, 0), case when mine.is_manually_unread then 1 else 0 end),
     mine.is_pinned,
     mine.is_archived,
     mine.is_muted,

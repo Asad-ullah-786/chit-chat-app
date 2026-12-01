@@ -78,6 +78,13 @@
           <kbd>⌘ K</kbd>
         </label>
 
+        <div class="chat-filters" id="chatFilters" role="group" aria-label="Filter conversations">
+          <button class="chat-filter active" type="button" data-chat-filter="all" aria-pressed="true">All <span class="chat-filter-count">0</span></button>
+          <button class="chat-filter" type="button" data-chat-filter="unread" aria-pressed="false">Unread <span class="chat-filter-count">0</span></button>
+          <button class="chat-filter" type="button" data-chat-filter="groups" aria-pressed="false">Groups <span class="chat-filter-count">0</span></button>
+          <button class="chat-filter" type="button" data-chat-filter="pinned" aria-pressed="false">Pinned <span class="chat-filter-count">0</span></button>
+        </div>
+
         <div class="people-feedback" id="peopleFeedback" role="status" aria-live="polite" hidden></div>
         <div class="chat-list" id="chatList" role="list"></div>
         <div class="sidebar-footer">

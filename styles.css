@@ -80,6 +80,12 @@ button { color: inherit; }
 .search-box svg { flex: 0 0 auto; width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
 .search-box input { min-width: 0; flex: 1; padding: 0; color: var(--ink); outline: none; background: transparent; border: 0; font-size: 11px; }
 .search-box input::placeholder { color: #aaa9b8; }
+.chat-filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; padding: 4px; margin-top: 9px; background: var(--canvas); border: 1px solid var(--line); border-radius: 11px; }
+.chat-filter { min-width: 0; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 7px 3px; color: var(--muted); background: transparent; border: 0; border-radius: 8px; cursor: pointer; font-size: 9px; font-weight: 700; white-space: nowrap; }
+.chat-filter:hover, .chat-filter:focus-visible { color: var(--ink); background: rgba(118, 88, 232, .08); outline: none; }
+.chat-filter.active { color: var(--purple); background: var(--surface); box-shadow: 0 2px 6px rgba(49, 42, 91, .08); }
+.chat-filter-count { color: var(--soft); font-size: 8px; font-weight: 600; }
+.chat-filter.active .chat-filter-count { color: var(--purple); }
 kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ecebf2; border-radius: 5px; font: 9px "DM Sans", sans-serif; }
 .chat-list { flex: 1; min-height: 0; margin: 13px -7px 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
 .chat-row-shell { position: relative; }
@@ -421,6 +427,12 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
 :root[data-theme="dark"] .conversation-intro h3 { color: var(--ink); }
 :root[data-theme="dark"] .chat-row:hover { background: #2d2b3d; }
 :root[data-theme="dark"] .chat-row.active { background: #373151; }
+:root[data-theme="dark"] .chat-filters { background: #232133; border-color: var(--line); }
+:root[data-theme="dark"] .chat-filter:hover,
+:root[data-theme="dark"] .chat-filter:focus-visible { color: var(--ink); background: #373151; }
+:root[data-theme="dark"] .chat-filter.active { color: #d5c9ff; background: #39364b; box-shadow: none; }
+:root[data-theme="dark"] .chat-filter-count,
+:root[data-theme="dark"] .chat-filter.active .chat-filter-count { color: #b6aadf; }
 :root[data-theme="dark"] .chat-preview,
 :root[data-theme="dark"] .chat-row.active .chat-preview { color: #b2aec4; }
 :root[data-theme="dark"] .chat-row-menu summary { color: #c2bfd1; }

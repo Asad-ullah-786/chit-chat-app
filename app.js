@@ -43,7 +43,7 @@ let loadingOlderMessages = false;
 let managingGroupId = null;
 const earlyCallCandidates = new Map();
 const messagePageSize = 50;
-const messageColumns = "id, conversation_id, sender_id, body, created_at, delivered_at, edited_at, reply_to, attachment_path, attachment_name, attachment_mime, attachment_size, sender:profiles!messages_sender_id_fkey(id, display_name, username, avatar_path)";
+const messageColumns = "id, conversation_id, sender_id, body, created_at, delivered_at, edited_at, reply_to, pinned_at, forwarded_from, is_forwarded, attachment_path, attachment_name, attachment_mime, attachment_size, sender:profiles!messages_sender_id_fkey(id, display_name, username, avatar_path)";
 const messageEmojis = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 const allowedAttachmentTypes = new Set([
   "image/jpeg", "image/png", "image/webp", "image/gif",
@@ -58,6 +58,8 @@ let authMode = "login";
 let passwordRecoveryMode = false;
 let avatarPreviewObjectUrl = null;
 let settingsReturnFocus = null;
+let forwardingMessageId = null;
+let forwardReturnFocus = null;
 const usernamePattern = /^[a-z0-9][a-z0-9_]{2,39}$/;
 
 const $ = (selector) => document.querySelector(selector);
@@ -110,6 +112,24 @@ function getInitials(name) {
 
 function normalizeUsername(value) {
   return value.trim().replace(/^@/, "").toLowerCase();
+}
+
+function conversationDraftKey(conversationId) {
+  return currentUser && conversationId
+    ? `chitchat-draft:${currentUser.id}:${conversationId}`
+    : null;
+}
+
+function getConversationDraft(conversationId) {
+  const key = conversationDraftKey(conversationId);
+  return key ? sessionStorage.getItem(key) || "" : "";
+}
+
+function saveConversationDraft(conversationId, value) {
+  const key = conversationDraftKey(conversationId);
+  if (!key) return;
+  if (value) sessionStorage.setItem(key, value);
+  else sessionStorage.removeItem(key);
 }
 
 function chatNameMarkup(user) {
@@ -1376,8 +1396,12 @@ function renderMessages({ scrollToBottom = true } = {}) {
     const delivered = mine && Boolean(message.delivered_at);
     const reply = activeMessages.find((item) => item.id === message.reply_to);
     const row = document.createElement("div");
-    row.className = `message-row${mine ? " mine" : ""}`;
+    row.className = `message-row${mine ? " mine" : ""}${message.pinned_at ? " pinned" : ""}`;
     row.dataset.messageId = message.id;
+    const messageFlags = [
+      message.pinned_at ? '<span class="message-flag pinned-flag">Pinned</span>' : "",
+      message.is_forwarded ? '<span class="message-flag forwarded-flag">Forwarded</span>' : "",
+    ].filter(Boolean).join("");
     const replyMarkup = message.reply_to
       ? `<div class="reply-preview"><strong>${escapeHtml(reply?.sender_id === currentUser.id ? "You" : reply?.sender?.display_name || otherUser?.display_name || "Message")}</strong><span>${escapeHtml(reply?.body || reply?.attachment_name || "Replied message")}</span></div>`
       : "";
@@ -1390,12 +1414,15 @@ function renderMessages({ scrollToBottom = true } = {}) {
     const actionsMarkup = editingMessageId === message.id ? "" : `
       <div class="message-actions">
         <button type="button" data-message-action="reply">Reply</button>
+        <button type="button" data-message-action="forward">Forward</button>
+        <button type="button" data-message-action="pin">${message.pinned_at ? "Unpin" : "Pin"}</button>
         ${messageEmojis.slice(0, 4).map((emoji) => `<button type="button" data-message-action="react" data-emoji="${emoji}" aria-label="React ${emoji}">${emoji}</button>`).join("")}
         ${mine ? '<button type="button" data-message-action="edit">Edit</button><button type="button" data-message-action="delete">Delete</button>' : ""}
       </div>`;
     row.innerHTML = `
       ${avatarMarkup(otherUser || { id: "", display_name: "User" }, "message-avatar")}
       <div class="message-content">
+        ${messageFlags ? `<div class="message-flags">${messageFlags}</div>` : ""}
         ${contentMarkup}
         ${actionsMarkup}
         ${renderMessageReactions(message)}
@@ -1547,6 +1574,111 @@ function updateReplyBanner() {
   const sender = replyingToMessage.sender_id === currentUser.id ? "yourself" : recipient?.display_name || "message";
   $("#replyLabel").textContent = `Replying to ${sender}: ${replyingToMessage.body || replyingToMessage.attachment_name || "attachment"}`;
   banner.hidden = false;
+}
+
+function openForwardDialog(message) {
+  forwardingMessageId = message.id;
+  forwardReturnFocus = document.activeElement;
+  const select = $("#forwardConversationSelect");
+  select.replaceChildren();
+  conversations.forEach((conversation) => {
+    const option = document.createElement("option");
+    option.value = conversation.id;
+    option.textContent = conversation.isGroup
+      ? `${conversation.otherUser.display_name} · Group`
+      : conversation.otherUser.display_name;
+    select.appendChild(option);
+  });
+  select.value = activeChatId;
+  $("#forwardMessagePreview").textContent = message.body || `Attachment: ${message.attachment_name || "file"}`;
+  $("#forwardFeedback").textContent = "";
+  $("#forwardFeedback").classList.remove("error");
+  $("#forwardModal").hidden = false;
+  select.focus();
+}
+
+function closeForwardDialog() {
+  $("#forwardModal").hidden = true;
+  forwardingMessageId = null;
+  if (forwardReturnFocus?.isConnected) forwardReturnFocus.focus();
+  forwardReturnFocus = null;
+}
+
+async function forwardMessage(event) {
+  event.preventDefault();
+  const message = activeMessages.find((item) => item.id === forwardingMessageId);
+  const destination = conversations.find((item) => item.id === $("#forwardConversationSelect").value);
+  if (!message || !destination) {
+    $("#forwardFeedback").textContent = "Choose a conversation and try again.";
+    $("#forwardFeedback").classList.add("error");
+    return;
+  }
+  const button = $("#forwardSubmit");
+  button.disabled = true;
+  let uploadedPath = null;
+  let sent = false;
+  try {
+    let attachment = {};
+    if (message.attachment_path) {
+      const { data: fileData, error: downloadError } = await supabase.storage
+        .from("chat-attachments")
+        .download(message.attachment_path);
+      if (downloadError) throw downloadError;
+      const file = new File([fileData], message.attachment_name, { type: message.attachment_mime });
+      if (!allowedAttachmentTypes.has(file.type) || file.size > 25 * 1024 * 1024) {
+        throw new Error("This attachment cannot be forwarded because it is not supported or exceeds 25 MB.");
+      }
+      const extension = file.name.split(".").pop().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
+      uploadedPath = `${destination.id}/${currentUser.id}/${crypto.randomUUID()}${extension ? `.${extension}` : ""}`;
+      showUploadProgress();
+      await uploadStorageObject("chat-attachments", uploadedPath, file, updateUploadProgress);
+      attachment = {
+        attachment_path: uploadedPath,
+        attachment_name: file.name.slice(0, 255),
+        attachment_mime: file.type,
+        attachment_size: file.size,
+      };
+    }
+
+    const { data, error } = await supabase
+      .from("messages")
+      .insert({
+        conversation_id: destination.id,
+        sender_id: currentUser.id,
+        body: message.body,
+        forwarded_from: message.id,
+        ...attachment,
+      })
+      .select(messageColumns)
+      .single();
+    if (error) throw error;
+    sent = true;
+    uploadedPath = null;
+
+    if (activeChatId === destination.id && !activeMessages.some((item) => item.id === data.id)) {
+      activeMessages.push({ ...(await hydrateMessage(data)), reactions: [] });
+      renderMessages();
+    }
+    await loadConversations();
+    closeForwardDialog();
+  } catch (error) {
+    if (!sent && uploadedPath) {
+      const { error: cleanupError } = await supabase.storage.from("chat-attachments").remove([uploadedPath]);
+      if (cleanupError) console.error("Could not clean up an incomplete forwarded attachment.", cleanupError);
+    }
+    if (sent) {
+      console.error("Message forwarded, but the conversation view could not be refreshed.", error);
+      closeForwardDialog();
+      showChatFeedback("Message forwarded, but the conversation view could not be refreshed.");
+    } else {
+      console.error("Could not forward the message.", error);
+      $("#forwardFeedback").textContent = error.message || "Couldn't forward this message.";
+      $("#forwardFeedback").classList.add("error");
+    }
+  } finally {
+    hideUploadProgress();
+    button.disabled = false;
+  }
 }
 
 function updateAttachmentPreview() {
@@ -2875,6 +3007,9 @@ async function openConversation(conversationId) {
   }
   const openSequence = ++conversationOpenSequence;
   if (activeCall || incomingCall) await finishCall(true);
+  if (activeChatId && activeChatId !== conversationId) {
+    saveConversationDraft(activeChatId, $("#messageInput").value);
+  }
   $("#chatFeedback").hidden = true;
   replyingToMessage = null;
   pendingAttachment = null;
@@ -2889,6 +3024,7 @@ async function openConversation(conversationId) {
     previousConversation.otherUser.online = false;
   }
   activeChatId = conversationId;
+  $("#messageInput").value = getConversationDraft(conversationId);
   messageSearchSequence += 1;
   window.clearTimeout(messageSearchTimeout);
   messageSearchResults = [];
@@ -3040,6 +3176,7 @@ async function sendMessage(text, file = pendingAttachment) {
       .single();
     if (error) throw error;
     const message = await hydrateMessage(data);
+    if (getConversationDraft(conversationId) === text) saveConversationDraft(conversationId, "");
     if (activeChatId === conversationId && !activeMessages.some((item) => item.id === message.id)) {
       activeMessages.push({ ...message, reactions: [] });
       renderMessages();
@@ -3048,11 +3185,12 @@ async function sendMessage(text, file = pendingAttachment) {
       replyingToMessage = null;
       pendingAttachment = null;
       $("#attachmentInput").value = "";
-      $("#messageInput").value = "";
+      if ($("#messageInput").value === text) $("#messageInput").value = "";
+      saveConversationDraft(conversationId, $("#messageInput").value);
       updateReplyBanner();
       updateAttachmentPreview();
       $("#chatFeedback").hidden = true;
-      sendTypingState(false);
+      sendTypingState($("#messageInput").value.trim().length > 0);
     }
     void loadConversations().catch((loadError) => console.error("Could not refresh conversations.", loadError));
   } catch (error) {
@@ -3146,6 +3284,22 @@ async function deleteMessage(messageId) {
       showChatFeedback("Message deleted. Its stored file could not be cleaned up.", false);
     }
   }
+}
+
+async function toggleMessagePin(message) {
+  const shouldPin = !message.pinned_at;
+  const { error } = await supabase.rpc("set_message_pinned", {
+    target_message_id: message.id,
+    should_pin: shouldPin,
+  });
+  if (error) {
+    showChatFeedback(error.message || "Couldn't update the pinned message.");
+    return;
+  }
+  activeMessages = activeMessages.map((item) => item.id === message.id
+    ? { ...item, pinned_at: shouldPin ? new Date().toISOString() : null }
+    : item);
+  renderMessages({ scrollToBottom: false });
 }
 
 function openEmojiPicker() {
@@ -3290,6 +3444,9 @@ $("#messageForm").addEventListener("submit", (event) => {
   event.preventDefault();
   void sendMessage($("#messageInput").value, pendingAttachment);
 });
+$("#forwardForm").addEventListener("submit", (event) => { void forwardMessage(event); });
+$("#closeForwardButton").addEventListener("click", closeForwardDialog);
+$("#forwardBackdrop").addEventListener("click", closeForwardDialog);
 $("#messages").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-message-action]");
   if (!button) return;
@@ -3301,6 +3458,13 @@ $("#messages").addEventListener("click", (event) => {
     replyingToMessage = message;
     updateReplyBanner();
     $("#messageInput").focus();
+  } else if (action === "forward") {
+    openForwardDialog(message);
+  } else if (action === "pin") {
+    void toggleMessagePin(message).catch((error) => {
+      console.error("Could not update a pinned message.", error);
+      showChatFeedback("Couldn't update the pinned message.");
+    });
   } else if (action === "react") {
     void toggleMessageReaction(message.id, button.dataset.emoji)
       .catch((error) => console.error("Could not update a message reaction.", error));
@@ -3366,6 +3530,7 @@ $("#toggleVideoButton").addEventListener("click", () => {
   $("#toggleVideoButton").textContent = enabled ? "Turn camera off" : "Turn camera on";
 });
 $("#messageInput").addEventListener("input", (event) => {
+  saveConversationDraft(activeChatId, event.currentTarget.value);
   sendTypingState(event.currentTarget.value.trim().length > 0);
 });
 $("#chatSearch").addEventListener("input", (event) => {
@@ -3487,6 +3652,10 @@ window.addEventListener("pagehide", () => {
   if (currentUser) void updateMyPresence();
 });
 document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("#forwardModal").hidden) {
+    closeForwardDialog();
+    return;
+  }
   if (event.key === "Escape" && !$("#notificationsModal").hidden) {
     closeNotifications();
     return;

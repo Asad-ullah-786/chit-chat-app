@@ -161,7 +161,7 @@
             </button>
           </div>
           <div class="emoji-picker" id="emojiPicker" role="group" aria-label="Choose an emoji" hidden></div>
-          <p class="composer-hint">Press <kbd>Enter</kbd> to send <span>·</span> Keep it kind, keep it real.</p>
+          <p class="composer-hint">Press <kbd>Enter</kbd> to send <span>·</span> Drafts stay in this browser session.</p>
         </form>
       </section>
     </main>
@@ -211,6 +211,25 @@
           <button class="settings-utility-button" id="markNotificationsReadButton" type="button">Mark all read</button>
         </div>
         <div class="notification-list" id="notificationList" aria-live="polite"></div>
+      </div>
+    </section>
+    <section class="settings-overlay" id="forwardModal" hidden>
+      <button class="settings-backdrop" id="forwardBackdrop" type="button" aria-label="Close forward message dialog"></button>
+      <div class="settings-dialog forward-dialog" role="dialog" aria-modal="true" aria-labelledby="forwardTitle">
+        <header class="settings-header">
+          <div>
+            <span class="eyebrow">SHARE A MESSAGE</span>
+            <h2 id="forwardTitle">Forward message</h2>
+          </div>
+          <button type="button" class="icon-button settings-close" id="closeForwardButton" aria-label="Close forward message dialog">×</button>
+        </header>
+        <form id="forwardForm" class="settings-section">
+          <p class="forward-message-preview" id="forwardMessagePreview"></p>
+          <label class="settings-label" for="forwardConversationSelect">Send to</label>
+          <select class="settings-input" id="forwardConversationSelect" required></select>
+          <p class="settings-feedback" id="forwardFeedback" role="status" aria-live="polite"></p>
+          <button class="settings-submit" id="forwardSubmit" type="submit">Forward message</button>
+        </form>
       </div>
     </section>
     <div class="upload-progress-wrap" id="uploadProgressWrap" role="status" aria-live="polite" hidden>

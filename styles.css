@@ -174,6 +174,7 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
 .day-divider::before, .day-divider::after { height: 1px; flex: 1; background: #eeedf3; content: ""; }
 .message-row { display: flex; align-items: flex-end; gap: 8px; max-width: 78%; animation: appear .24s ease both; }
 .message-row.mine { align-self: flex-end; flex-direction: row-reverse; }
+.message-row.pinned .message-bubble { outline: 2px solid rgba(232, 183, 74, .55); outline-offset: 2px; }
 .message-avatar { width: 25px; height: 25px; background: var(--avatar-bg, #a28ce9); font-size: 9px; }
 .message-row.mine .message-avatar { visibility: hidden; }
 .message-content { min-width: 0; }
@@ -219,7 +220,11 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
 .emoji-choice { width: 38px; height: 38px; background: transparent; border: 0; border-radius: 9px; font-size: 22px; cursor: pointer; }
 .emoji-choice:hover { background: var(--lavender); }
 .message-content { max-width: 100%; }
-.message-actions { display: flex; align-items: center; gap: 3px; margin-top: 4px; opacity: 0; transition: opacity .16s ease; }
+.message-flags { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 4px; }
+.message-flag { padding: 2px 6px; border-radius: 9px; font-size: 8px; font-weight: 700; }
+.pinned-flag { color: #80621c; background: #fff3ce; }
+.forwarded-flag { color: var(--purple-dark); background: var(--lavender); }
+.message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-top: 4px; opacity: 0; transition: opacity .16s ease; }
 .message-row:hover .message-actions, .message-row:focus-within .message-actions { opacity: 1; }
 .message-actions button, .message-edit button { padding: 4px 7px; color: var(--muted); background: var(--surface); border: 1px solid var(--line); border-radius: 7px; font-size: 9px; cursor: pointer; }
 .message-actions button:hover, .message-edit button:hover { color: var(--purple); border-color: var(--purple); }
@@ -324,6 +329,7 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
 .settings-overlay[hidden] { display: none; }
 .settings-backdrop { position: absolute; inset: 0; background: rgba(25, 23, 42, .42); border: 0; cursor: default; backdrop-filter: blur(4px); }
 .settings-dialog { position: relative; z-index: 1; width: min(100%, 520px); max-height: min(92vh, 850px); max-height: min(92dvh, 850px); padding: 24px; overflow-y: auto; overscroll-behavior: contain; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 25px 90px rgba(30, 25, 65, .24); }
+.forward-message-preview { max-height: 120px; padding: 11px 12px; margin: 0 0 12px; overflow: auto; color: var(--muted); background: var(--canvas); border-left: 3px solid var(--purple); border-radius: 8px; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
 .settings-header { display: flex; align-items: flex-start; justify-content: space-between; padding-bottom: 15px; border-bottom: 1px solid var(--line); }
 .settings-header h2 { margin: 5px 0 0; font: 800 21px "Manrope", sans-serif; letter-spacing: -.5px; }
 .settings-close { width: 30px; height: 30px; padding: 0; font-size: 25px; line-height: 1; }
@@ -427,6 +433,7 @@ kbd { padding: 3px 5px; color: #aaa9b8; background: white; border: 1px solid #ec
 :root[data-theme="dark"] .message-bubble,
 :root[data-theme="dark"] .typing-bubble { color: #e6e3ef; background: #2b293a; border-color: #3a384b; }
 :root[data-theme="dark"] .message-row.mine .message-bubble { color: white; background: linear-gradient(135deg, #8068dc, #6e55c4); }
+:root[data-theme="dark"] .pinned-flag { color: #f0d18a; background: #4a3e27; }
 :root[data-theme="dark"] .composer-wrap,
 :root[data-theme="dark"] .conversation-header { background: var(--surface); border-color: var(--line); }
 :root[data-theme="dark"] .composer input,
